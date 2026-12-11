@@ -172,6 +172,7 @@ class _SetupRoleParams(BaseModel):
     reasoning_effort: Optional[str] = Field(default=None, alias="reasoningEffort")
     user_agent: Optional[str] = Field(default=None, alias="userAgent")
     subagent_model: Optional[str] = Field(default=None, alias="subagentModel")
+    permission_mode: Optional[str] = Field(default=None, alias="permissionMode")
 
 
 class _LoginCodeParams(BaseModel):
@@ -181,6 +182,7 @@ class _LoginCodeParams(BaseModel):
 class _SetupActiveRoleParams(BaseModel):
     model: Optional[str] = None
     reasoning_effort: Optional[str] = Field(default=None, alias="reasoningEffort")
+    permission_mode: Optional[str] = Field(default=None, alias="permissionMode")
 
 
 class _McpAddParams(BaseModel):

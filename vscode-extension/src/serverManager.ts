@@ -25,14 +25,14 @@ export interface Identity {
   port?: number;
   /** OS process id, used to replace an out-of-date server we reused. */
   pid?: number;
-  /** Installed raggiecode version reported by the server (e.g. "1.1.0"). */
+  /** Installed raggiecode version reported by the server (e.g. "1.1.1"). */
   version?: string;
   /** True when any HTTP process (raggie or not) answered on the port. */
   answered?: boolean;
 }
 
 /** Minimum raggiecode version this extension requires the backend to run. */
-export const EXPECTED_BACKEND_VERSION = "1.1.0";
+export const EXPECTED_BACKEND_VERSION = "1.1.1";
 
 /**
  * True when an installed version is strictly older than the expected version.

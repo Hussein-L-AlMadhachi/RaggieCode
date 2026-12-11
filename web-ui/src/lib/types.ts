@@ -244,6 +244,8 @@ export interface SetupRole {
   userAgent: string;
   /** Model the role's subagents run on; blank = provider default / same model. */
   subagentModel: string;
+  /** "manual" (ask before risky tool calls) or "auto" (Claude Code auto mode). */
+  permissionMode?: string;
 }
 
 export interface CodexStatus {
@@ -314,6 +316,8 @@ export interface SetupProvider {
   defaultModel?: string;
   /** Model subagents use when a role's subagent model is blank. */
   defaultSubagentModel?: string;
+  /** Approval modes a role can pick ([] = provider has no such switch). */
+  permissionModes?: string[];
 }
 
 export interface ProviderModel {

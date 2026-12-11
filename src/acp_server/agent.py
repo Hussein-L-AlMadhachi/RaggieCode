@@ -962,6 +962,8 @@ class RaggieACPAgent:
                     # Blank: claude-code uses sonnet, other providers reuse
                     # the role's own model.
                     "subagentModel": cfg.get("subagent_model") or "",
+                    # Only meaningful for providers listing permissionModes.
+                    "permissionMode": cfg.get("permission_mode") or "manual",
                 }
                 for name, cfg in roles.items()
             ]
@@ -988,6 +990,8 @@ class RaggieACPAgent:
                     "models": provider_models(p),
                     "defaultModel": (behavior or {}).get("default_model", "") or "",
                     "defaultSubagentModel": (behavior or {}).get("default_subagent_model", "") or "",
+                    # [] when the provider has no auto/manual approval switch.
+                    "permissionModes": list((behavior or {}).get("permission_modes", [])),
                 })
 
             # Setup is complete when there is at least one API key and
@@ -1052,7 +1056,7 @@ class RaggieACPAgent:
 
     async def setup_update_role(self, role, model=None, base_url=None, provider=None,
                                 context_window=None, reasoning_effort=None, user_agent=None,
-                                subagent_model=None, **kwargs):
+                                subagent_model=None, permission_mode=None, **kwargs):
         from Agent.config import load_roles, save_roles
 
         def _update():
@@ -1078,12 +1082,29 @@ class RaggieACPAgent:
                 cfg["user_agent"] = (user_agent or "").strip()
             if subagent_model is not None:
                 cfg["subagent_model"] = (subagent_model or "").strip()
+            if permission_mode is not None:
+                cfg["permission_mode"] = _permission_mode_value(permission_mode)
             save_roles(roles)
+            self._apply_to_live_roles(role, permission_mode=cfg.get("permission_mode"))
             return {"ok": True}
 
         return await asyncio.get_running_loop().run_in_executor(None, _update)
 
-    async def update_active_role(self, model=None, reasoning_effort=None, **kwargs):
+    def _apply_to_live_roles(self, role, permission_mode=None):
+        """Copy a saved permission mode onto live sessions running ``role``,
+        so the next turn uses it without reopening the chat."""
+        if permission_mode is None:
+            return
+        for session in self.sessions.values():
+            agent = session.agent
+            if agent.agent_role != role:
+                continue
+            role_cfg = agent.roles.get(role)
+            if role_cfg is not None:
+                role_cfg["permission_mode"] = permission_mode
+
+    async def update_active_role(self, model=None, reasoning_effort=None,
+                                 permission_mode=None, **kwargs):
         """Update the running role's model and/or reasoning effort.
 
         Persists to roles.json (so future sessions pick it up) and applies the
@@ -1117,7 +1138,11 @@ class RaggieACPAgent:
                 cfg["reasoning"] = bool(effort)
                 new_effort = effort
 
+            if permission_mode is not None:
+                cfg["permission_mode"] = _permission_mode_value(permission_mode)
+
             save_roles(roles)
+            self._apply_to_live_roles(self.role, permission_mode=cfg.get("permission_mode"))
 
             # Apply to every live session's agent so the change is effective
             # for the next turn without reopening the chat.
@@ -1728,3 +1753,13 @@ class RaggieACPAgent:
             return io_backend.PLAN_CANCELLED
 
         return handler
+
+
+def _permission_mode_value(value):
+    """Validate a role permission mode sent by the UI ("manual" or "auto")."""
+    value = (value or "").strip().lower()
+    if value not in ("manual", "auto"):
+        raise acp.RequestError.invalid_params(
+            {"detail": "permissionMode must be 'manual' or 'auto'"}
+        )
+    return value

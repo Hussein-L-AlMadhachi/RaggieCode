@@ -58,6 +58,17 @@
     if (effort === chatStore.activeRole?.reasoningEffort) return;
     await chatStore.updateActiveRole({ reasoningEffort: effort });
   }
+
+  const permissionHints: Record<string, string> = {
+    manual: 'Ask before shell commands and file access outside the project',
+    auto: "Claude Code's auto mode approves or blocks each action itself",
+  };
+
+  async function applyPermissionMode(mode: string) {
+    infoOpen = false;
+    if (mode === (chatStore.activeRole?.permissionMode ?? 'manual')) return;
+    await chatStore.updateActiveRole({ permissionMode: mode });
+  }
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
@@ -166,6 +177,9 @@
         >
           <span class="model">{chatStore.activeRole.model}</span>
           <span class="effort">· {chatStore.activeRole.reasoningEffort}</span>
+          {#if chatStore.permissionModes.length > 0 && chatStore.activeRole.permissionMode === 'auto'}
+            <span class="effort">· auto mode</span>
+          {/if}
         </button>
         {#if infoOpen}
           <div class="pop-backdrop" role="presentation" onclick={closeInfo}></div>
@@ -208,6 +222,21 @@
                 </button>
               {/each}
             </div>
+            {#if chatStore.permissionModes.length > 0}
+              <div class="pop-label">approvals</div>
+              <div class="pop-effort">
+                {#each chatStore.permissionModes as mode (mode)}
+                  <button
+                    class="pop-effort-btn"
+                    class:selected={mode === (chatStore.activeRole.permissionMode ?? 'manual')}
+                    title={permissionHints[mode] ?? mode}
+                    onclick={() => applyPermissionMode(mode)}
+                  >
+                    {mode}
+                  </button>
+                {/each}
+              </div>
+            {/if}
           </div>
         {/if}
       </div>

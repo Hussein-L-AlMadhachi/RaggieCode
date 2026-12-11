@@ -364,6 +364,10 @@ class CodexTurn:
                 f'mcp_servers.{MCP_SERVER}.url="{mcp.url}"',
                 f'mcp_servers.{MCP_SERVER}.bearer_token_env_var="RAGGIE_CODEX_MCP_TOKEN"',
                 f'mcp_servers.{MCP_SERVER}.tool_timeout_sec=86400',
+                f'mcp_servers.{MCP_SERVER}.required=true',
+                # Raggie handles approvals when it executes these tools.
+                # A second prompt here would be rejected by deny_all.
+                f'mcp_servers.{MCP_SERVER}.default_tools_approval_mode="approve"',
             ),
             env={"RAGGIE_CODEX_MCP_TOKEN": mcp.token},
         )
@@ -376,8 +380,12 @@ class CodexTurn:
             "approval_mode": ApprovalMode.deny_all,
             "developer_instructions": (
                 f"{self.agent.system_prompt}\n\n"
-                "Use Raggie's raggie_tools MCP tools for edits, commands requiring writes, "
-                "user questions, and Raggie task tracking. Codex's built-in sandbox is read-only."
+                f"Codex's built-in sandbox is read-only. For file edits, use the "
+                f"`{MCP_SERVER}` MCP server's ReplaceText, EditSymbol, or WriteFile tools "
+                "when available to this role. If a built-in editing tool reports a sandbox "
+                "or approval error, call the appropriate Raggie tool to make the edit. "
+                "Use Raggie's MCP tools for commands requiring writes, user questions, "
+                "and Raggie task tracking."
             ),
         }
         effort = role.get("reasoning_effort")

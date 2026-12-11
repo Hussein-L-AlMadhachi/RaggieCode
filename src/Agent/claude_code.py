@@ -82,6 +82,18 @@ _READ_TOOLS = frozenset({"Read", "Glob", "Grep", "LS", "NotebookRead"})
 
 _EFFORT_VALUES = ("low", "medium", "high", "xhigh", "max")
 
+# A role's ``permission_mode`` -> Claude Code's. "manual" keeps raggie's
+# approval prompts; "auto" lets Claude Code's classifier approve or deny
+# each built-in tool call (raggie's own MCP tools keep their own checks).
+PERMISSION_MODES = {"manual": "default", "auto": "auto"}
+DEFAULT_PERMISSION_MODE = "manual"
+
+
+def permission_mode(role):
+    """The role's permission mode name, "manual" unless set to a known one."""
+    value = str((role or {}).get("permission_mode") or "").strip().lower()
+    return value if value in PERMISSION_MODES else DEFAULT_PERMISSION_MODE
+
 # Upper bound on replayed history (characters) when a session restarts.
 _REPLAY_CHAR_LIMIT = 120_000
 
@@ -1105,7 +1117,7 @@ class ClaudeCodeTurn:
             # also keeps the user's Claude Code hooks and permission rules out.
             setting_sources=[],
             disallowed_tools=list(DISABLED_BUILTINS),
-            permission_mode="default",
+            permission_mode=PERMISSION_MODES[permission_mode(role)],
             can_use_tool=self._can_use_tool,
             hooks={"PreToolUse": [HookMatcher(
                 matcher=f"{MCP_PREFIX}.*", hooks=[self._record_tool_use_id],

@@ -116,6 +116,11 @@ export async function setupUpdateKey(keyId: string, apiKey: string) {
   return rpc('setup/update_key', { keyId, apiKey });
 }
 
+/** Set only a role's permission mode ("manual" | "auto"). */
+export async function setupSetPermissionMode(role: string, permissionMode: string) {
+  return rpc('setup/update_role', { role, permissionMode });
+}
+
 export async function setupUpdateRole(
   role: string,
   model: string,
@@ -125,6 +130,7 @@ export async function setupUpdateRole(
   reasoningEffort: string,
   userAgent: string,
   subagentModel: string,
+  permissionMode?: string,
 ) {
   return rpc('setup/update_role', {
     role,
@@ -135,6 +141,7 @@ export async function setupUpdateRole(
     reasoningEffort,
     userAgent,
     subagentModel,
+    ...(permissionMode ? { permissionMode } : {}),
   });
 }
 
@@ -368,7 +375,7 @@ class ChatStore {
   /** Update the running role's model and/or reasoning effort (persisted to
    * roles.json by the backend), then refresh setup status so the footer
    * label and effort options stay in sync. */
-  async updateActiveRole(patch: { model?: string; reasoningEffort?: string }) {
+  async updateActiveRole(patch: { model?: string; reasoningEffort?: string; permissionMode?: string }) {
     try {
       await rpc('setup/update_active_role', patch);
       toast('Updated');
@@ -406,6 +413,14 @@ class ChatStore {
     );
     const values = (provider?.reasoningEffortValues ?? []).filter((v) => !!v);
     return values.length > 0 ? values : ['auto'];
+  }
+
+  /** Approval modes the active role's provider offers ([] = none). */
+  get permissionModes(): string[] {
+    const provider = (this.setupData?.providers ?? []).find(
+      (p) => p.name === this.activeRole?.provider,
+    );
+    return provider?.permissionModes ?? [];
   }
 
   /** Known models for a provider ([] = typed in). For claude-code this is

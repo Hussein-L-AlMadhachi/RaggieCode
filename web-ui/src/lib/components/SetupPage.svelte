@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { friendlyError } from '../api';
-import { chatStore, mcpAdd, mcpList, mcpRemove, mcpTest, setupAddKey, setupAntigravityLogin, setupAntigravityLoginCancel, setupAntigravityLoginCode, setupAntigravityLoginStatus, setupAntigravityStatus, setupClaudeCodeInstall, setupClaudeCodeLogin, setupClaudeCodeLoginCancel, setupClaudeCodeLoginCode, setupClaudeCodeLoginStatus, setupClaudeCodeStatus, setupRemoveKey, setupUpdateRole, setupUpdateKey } from '../store.svelte';
+import { chatStore, mcpAdd, mcpList, mcpRemove, mcpTest, setupAddKey, setupAntigravityLogin, setupAntigravityLoginCancel, setupAntigravityLoginCode, setupAntigravityLoginStatus, setupAntigravityStatus, setupClaudeCodeInstall, setupClaudeCodeLogin, setupClaudeCodeLoginCancel, setupClaudeCodeLoginCode, setupClaudeCodeLoginStatus, setupClaudeCodeStatus, setupRemoveKey, setupSetPermissionMode, setupUpdateRole, setupUpdateKey } from '../store.svelte';
   import { toast } from '../toast.svelte';
   import type { AntigravityStatus, ClaudeCodeInstallResult, ClaudeCodeStatus, ClaudeLoginStatus, McpServer, McpTestResult, ProviderModel, SetupProvider, SetupRole } from '../types';
   import { setupCodexInstall, setupCodexLogin, setupCodexStatus } from '../store.svelte';
@@ -28,6 +28,7 @@ import { chatStore, mcpAdd, mcpList, mcpRemove, mcpTest, setupAddKey, setupAntig
     reasoningEffort: string;
     userAgent: string;
     subagentModel: string;
+    permissionMode: string;
   };
   let roleDrafts = $state<Record<string, RoleDraft>>({});
 
@@ -66,6 +67,7 @@ import { chatStore, mcpAdd, mcpList, mcpRemove, mcpTest, setupAddKey, setupAntig
       reasoningEffort: role.reasoningEffort || 'auto',
       userAgent: role.userAgent ?? '',
       subagentModel: role.subagentModel ?? '',
+      permissionMode: role.permissionMode || 'manual',
     };
   }
 
@@ -560,6 +562,7 @@ import { chatStore, mcpAdd, mcpList, mcpRemove, mcpTest, setupAddKey, setupAntig
         draft.reasoningEffort.trim() || 'auto',
         draft.userAgent.trim(),
         draft.subagentModel.trim(),
+        providerInfo(draft.provider)?.permissionModes?.length ? draft.permissionMode : undefined,
       );
       await refresh();
       toast(`Role '${name}' updated`, 'success');
@@ -729,6 +732,39 @@ import { chatStore, mcpAdd, mcpList, mcpRemove, mcpTest, setupAddKey, setupAntig
   const allRolesOnClaude = $derived(
     roleCount > 0 && (chatStore.setupData?.roles ?? []).every((r) => r.provider === 'claude-code'),
   );
+  const permissionModeLabels: Record<string, string> = { manual: 'manual', auto: 'auto mode' };
+
+  /** Roles running on claude-code, for the provider-wide approvals switch. */
+  const claudeRoles = $derived(
+    (chatStore.setupData?.roles ?? []).filter((r) => r.provider === 'claude-code'),
+  );
+  /** Their shared approval mode, or '' when they differ. */
+  const claudeApprovalMode = $derived.by(() => {
+    const modes = new Set(claudeRoles.map((r) => r.permissionMode || 'manual'));
+    return modes.size === 1 ? [...modes][0] : '';
+  });
+
+  /** Set the approval mode of every claude-code role. */
+  async function setClaudeApprovalMode(mode: string) {
+    if (mode === claudeApprovalMode) return;
+    actionError = '';
+    saving = true;
+    try {
+      for (const role of claudeRoles) {
+        await setupSetPermissionMode(role.name, mode);
+      }
+      await refresh();
+      toast(mode === 'auto' ? 'Claude Code now runs in auto mode' : 'Claude Code now asks before risky actions', 'success');
+    } catch (err) {
+      if (!chatStore.absorbConfigError(err)) {
+        actionError = friendlyError(err);
+        toast(actionError, 'error');
+      }
+    } finally {
+      saving = false;
+    }
+  }
+
   const allRolesOnCodex = $derived(
     roleCount > 0 && (chatStore.setupData?.roles ?? []).every((role) => role.provider === 'codex'),
   );
@@ -1460,6 +1496,24 @@ import { chatStore, mcpAdd, mcpList, mcpRemove, mcpTest, setupAddKey, setupAntig
                             />
                           {/if}
                         </label>
+                        {#if providerInfo(roleDrafts[role.name]?.provider ?? '')?.permissionModes?.length}
+                          <label>
+                            Approvals
+                            <select
+                              id={`setup-role-${role.name}-permission-mode`}
+                              name="permissionMode"
+                              value={roleDrafts[role.name]?.permissionMode ?? 'manual'}
+                              onchange={(e) => {
+                                const d = roleDrafts[role.name];
+                                if (d) d.permissionMode = e.currentTarget.value;
+                              }}
+                            >
+                              {#each providerInfo(roleDrafts[role.name]?.provider ?? '')?.permissionModes ?? [] as mode (mode)}
+                                <option value={mode}>{permissionModeLabels[mode] ?? mode}</option>
+                              {/each}
+                            </select>
+                          </label>
+                        {/if}
                       </div>
 
                       {#if roleIsKeyless(role.name)}
@@ -1630,6 +1684,37 @@ import { chatStore, mcpAdd, mcpList, mcpRemove, mcpTest, setupAddKey, setupAntig
               <p class="note attention">Restart Raggie to start using the new version.</p>
             {/if}
 
+            {#if claudeStatus.sdk.installed && claudeRoles.length > 0}
+              <div class="approval-mode">
+                <span class="approval-label">Approvals</span>
+                <div class="approval-choices" role="radiogroup" aria-label="Claude Code approvals">
+                  {#each ['manual', 'auto'] as mode (mode)}
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={claudeApprovalMode === mode}
+                      class={claudeApprovalMode === mode ? 'secondary selected' : 'secondary'}
+                      disabled={saving}
+                      onclick={() => setClaudeApprovalMode(mode)}
+                    >
+                      {permissionModeLabels[mode]}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+              <p class="note">
+                {#if claudeApprovalMode === 'auto'}
+                  Auto mode: Claude Code's safety classifier approves routine shell commands and edits and
+                  blocks risky ones, without asking you. Needs a plan and model that support auto mode.
+                {:else if claudeApprovalMode === 'manual'}
+                  Manual: Raggie asks before shell commands that change things and before file access
+                  outside the project.
+                {:else}
+                  Your Claude Code roles use different approval modes; pick one to set them all, or set
+                  each role in Roles.
+                {/if}
+              </p>
+            {/if}
             {#if claudeStatus.sdk.installed}
               {#if allRolesOnClaude}
                 <p class="note">Every role uses <code>claude-code</code>. Change models per role in Roles.</p>
@@ -2110,6 +2195,32 @@ import { chatStore, mcpAdd, mcpList, mcpRemove, mcpTest, setupAddKey, setupAntig
     font-size: var(--fs-md);
     line-height: 1.55;
     max-width: 60ch;
+  }
+
+  .approval-mode {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-6);
+  }
+
+  .approval-label {
+    font-size: var(--fs-sm);
+    color: var(--fg-muted);
+  }
+
+  .approval-choices {
+    display: flex;
+  }
+
+  .approval-choices :global(.secondary + .secondary) {
+    border-left: none;
+  }
+
+  .setup .approval-choices :global(.secondary.selected) {
+    background: var(--primary-bg);
+    color: var(--primary-fg);
+    border-color: var(--primary-bg);
   }
 
   .note {

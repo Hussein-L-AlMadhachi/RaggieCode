@@ -388,6 +388,9 @@ PROVIDER_BEHAVIORS["claude-code"] = {
     # agent plans and edits on Opus, Claude Code's Task subagents run Sonnet.
     "default_model": "claude-opus-5-5",
     "default_subagent_model": "claude-sonnet-5-5",
+    # A role's permission_mode: "manual" asks before shell commands and
+    # out-of-project file access; "auto" lets Claude Code's auto mode decide.
+    "permission_modes": ["manual", "auto"],
 }
 
 PROVIDER_BEHAVIORS["codex"] = {
