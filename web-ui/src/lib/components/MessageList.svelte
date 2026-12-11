@@ -2,11 +2,27 @@
   import { tick } from 'svelte';
   import { chatStore } from '../store.svelte';
   import { contextFromParts } from '../reply';
-  import type { Message, SubagentMessage, ToolMessage } from '../types';
+  import type { Message, SubagentMessage, ToolMessage, UserMessage } from '../types';
   import Markdown from './Markdown.svelte';
   import Loader from './Loader.svelte';
+  import ConfirmModal from './ConfirmModal.svelte';
+  import { copyText } from '../clipboard';
+  import { toast } from '../toast.svelte';
 
   let container: HTMLDivElement | undefined = $state();
+
+  // User message queued for removal via its remove button (null = modal closed).
+  let removalTarget = $state<UserMessage | null>(null);
+  let removing = $state(false);
+
+  async function confirmRemoval() {
+    const target = removalTarget;
+    if (!target) return;
+    removalTarget = null;
+    removing = true;
+    await chatStore.removeUserMessage(target);
+    removing = false;
+  }
 
   const messages = $derived(chatStore.messages);
 
@@ -257,11 +273,26 @@
     });
     replySelection = null;
   }
+
+  // Clipboard access is unavailable inside the VS Code webview, so the copy
+  // goes through the bridge (extension host) there and through the browser
+  // clipboard when the UI runs standalone.
+  async function copySelection() {
+    const selection = replySelection;
+    if (!selection) return;
+    const ok = await copyText(selection.text);
+    if (ok) {
+      replySelection = null;
+      toast('copied', 'success');
+    } else {
+      toast('copy failed: the clipboard is not reachable here', 'error');
+    }
+  }
 </script>
 
 <svelte:window
   onmousedown={(e) => {
-    if (!(e.target as HTMLElement).closest?.('.reply-selection')) {
+    if (!(e.target as HTMLElement).closest?.('.selection-actions')) {
       replySelection = null;
     }
   }}
@@ -361,13 +392,44 @@
             <Markdown text={m.text} />
           </div>
         {:else}
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <pre
-            class="user"
-            data-mid={m.mid}
-            dir="auto"
-            onmouseup={(e) => onSelectionMouseUp(e, m)}
-          >{m.text}</pre>
+          <div class="user-row">
+            {#if !chatStore.busy && !chatStore.cancelling && m.mid !== undefined}
+              <button
+                class="user-remove"
+                type="button"
+                disabled={removing}
+                title="Remove this message and everything after it"
+                aria-label="Remove this message and everything after it"
+                onclick={() => (removalTarget = m)}
+              >
+                <svg
+                  class="trash"
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M3 6h18" />
+                  <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+                  <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                  <path d="M10 11v6" />
+                  <path d="M14 11v6" />
+                </svg>
+              </button>
+            {/if}
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+            <pre
+              class="user"
+              data-mid={m.mid}
+              dir="auto"
+              onmouseup={(e) => onSelectionMouseUp(e, m)}
+            >{m.text}</pre>
+          </div>
         {/if}
       {:else if m.kind === 'notice'}
         <div class="notice">{m.text}</div>
@@ -439,13 +501,25 @@
 {/if}
 
 {#if replySelection}
-  <button
-    class="reply-selection"
+  <div
+    class="selection-actions"
     style:left={`${replySelection.x}px`}
     style:top={`${replySelection.y}px`}
-    onclick={submitSelectionReply}
-  >reply</button>
+  >
+    <button class="sel-btn" onclick={copySelection}>copy</button>
+    <button class="sel-btn" onclick={submitSelectionReply}>reply</button>
+  </div>
 {/if}
+
+<ConfirmModal
+  open={!!removalTarget}
+  title="Remove message?"
+  message="This deletes this message and every message after it in this chat. Your code is not changed."
+  confirmLabel="remove"
+  cancelLabel="keep"
+  onconfirm={confirmRemoval}
+  oncancel={() => (removalTarget = null)}
+/>
 
 <style>
   .empty {
@@ -599,6 +673,55 @@
     border: var(--border-w) solid var(--border-soft);
     border-radius: var(--radius-md);
     padding: var(--sp-6) var(--sp-7);
+  }
+
+  /* Right-aligned row holding the remove button and the user bubble. The
+     bubble keeps max-width relative to the row so long prompts still wrap. */
+  .user-row {
+    align-self: stretch;
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: var(--sp-3);
+  }
+
+  /* Small square trash button, styled like the confirm modal close button.
+     Muted until hover/focus so it does not compete with the transcript. */
+  .user-remove {
+    flex: none;
+    width: var(--checkbox);
+    height: var(--checkbox);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: var(--border-w) solid var(--border);
+    background: var(--bg);
+    color: var(--fg-muted);
+    padding: 0;
+    cursor: pointer;
+    opacity: 0.55;
+    transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .user-remove svg {
+    display: block;
+  }
+
+  .user-row:hover .user-remove,
+  .user-row:focus-within .user-remove,
+  .user-remove:focus-visible {
+    opacity: 1;
+  }
+
+  .user-remove:hover,
+  .user-remove:focus-visible {
+    color: var(--danger-fg);
+    border-color: var(--danger-fg);
+  }
+
+  .user-remove:disabled {
+    cursor: default;
+    opacity: 0.35;
   }
 
   .user {
@@ -885,12 +1008,17 @@
     background: var(--bg);
   }
 
-  /* Floating "reply" button shown above a native text selection. Fixed to
-     the viewport so it tracks the selection rect regardless of scroll. */
-  .reply-selection {
+  /* Floating actions shown above a native text selection. Fixed to the
+     viewport so they track the selection rect regardless of scroll. */
+  .selection-actions {
     position: fixed;
     transform: translate(-50%, calc(-100% - 8px));
     z-index: 60;
+    display: flex;
+    gap: var(--sp-2);
+  }
+
+  .sel-btn {
     font-family: var(--mono);
     font-size: var(--fs-2xs);
     letter-spacing: 0.06em;
@@ -901,11 +1029,10 @@
     border: var(--border-w) solid var(--primary-bg);
     box-shadow: 2px 2px 0 var(--border-soft);
     white-space: nowrap;
-    pointer-events: auto;
     cursor: pointer;
   }
 
-  .reply-selection:hover {
+  .sel-btn:hover {
     background: var(--primary-bg-hover);
   }
 </style>

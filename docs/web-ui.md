@@ -45,6 +45,7 @@ A chat is locked only while a turn is generating, with an OS-level file lock und
 - **Handover**: when a context handover happens, the handover document is shown as its own panel.
 - **Code health**: a health panel with the latest stats, refreshable on demand. It never mixes into chat text.
 - **Cancel and resume**: stop a turn at any point. Pending prompts are auto-denied so the agent stops cleanly. An interrupted turn can be resumed.
+- **Remove a prompt**: every user message has a remove button. It deletes that message and everything after it in the chat, without touching your code. To roll back the last code change, use [`/undo`](undo-and-history.md) instead. A confirmation step asks first, and the action is unavailable while a turn is running.
 - **Model and effort**: shown next to the composer and switchable for the active role.
 - **Light and dark themes**, and automatic RTL / LTR text direction.
 
@@ -114,6 +115,7 @@ The UI talks to the endpoint it is served from: JSON-RPC 2.0 over `POST /`. You 
 | `chats/open` | `{chatId, cwd}` | `{sessionId}` |
 | `chats/delete` | `{chatId}` | `{ok: true}` |
 | `chats/history` | `{sessionId, limit?, beforeId?}` | `{messages, hasMore, nextBefore}`, paginated from newest |
+| `chats/truncate` | `{sessionId, messageId}` | Deletes that message and every later one, without touching your code. Returns `{deleted, subagentSessions}` |
 | `chats/search` | `{query, limit?}` | Matching user messages (full-text search) |
 | `session/resume` | `{sessionId}` | SSE stream, continues an interrupted turn |
 | `session/dangling` | `{sessionId}` | Whether the session has interrupted work |

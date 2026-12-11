@@ -8,6 +8,8 @@ Start with [Getting started](getting-started.md) if you have not run Raggie yet.
 |---|---|
 | [Getting started](getting-started.md) | VS Code extension, command-line install, setup, first session, `@file` references, `/undo` |
 | [Commands](commands.md) | All CLI commands and in-chat slash commands |
+| [Claude Code](claude-code.md) | Run Raggie on your Claude Pro or Max subscription through Claude Code |
+| [OpenAI Codex](codex.md) | Install optional Codex support and sign in with ChatGPT |
 | [Configuration](configuration.md) | Config files, `roles.json`, providers, `AGENTS.md`, `.gitignore` / `.aiignore` |
 | [Local models](local-models.md) | Ollama, vLLM, LM Studio and other local servers |
 | [FAQ](faq.md) | Common questions |

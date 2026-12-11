@@ -26,6 +26,11 @@
   function openInfo() {
     modelDraft = chatStore.activeRole?.model ?? '';
     infoOpen = true;
+    if (chatStore.activeRole?.provider === 'claude-code' && !chatStore.claudeModels) {
+      void chatStore.loadClaudeModels();
+    } else if (chatStore.activeRole?.provider === 'antigravity' && !chatStore.antigravityModels) {
+      void chatStore.loadAntigravityModels();
+    }
   }
 
   function closeInfo() {
@@ -34,6 +39,11 @@
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') infoOpen = false;
+  }
+
+  async function pickModel(model: string) {
+    modelDraft = model;
+    await applyModel();
   }
 
   async function applyModel() {
@@ -161,6 +171,20 @@
           <div class="pop-backdrop" role="presentation" onclick={closeInfo}></div>
           <div class="model-popover">
             <label class="pop-label" for="pop-model-input">model</label>
+            {#if chatStore.modelOptions.length > 0}
+              <div class="pop-effort pop-models">
+                {#each chatStore.modelOptions.filter((m) => !m.more) as m (m.id)}
+                  <button
+                    class="pop-effort-btn"
+                    class:selected={m.id === chatStore.activeRole.model}
+                    title={m.id}
+                    onclick={() => pickModel(m.id)}
+                  >
+                    {m.label}
+                  </button>
+                {/each}
+              </div>
+            {/if}
             <div class="pop-row">
               <input
                 id="pop-model-input"
@@ -499,6 +523,11 @@
     gap: var(--sp-2);
   }
 
+  /* Model choices sit above the free-text model field. */
+  .pop-models {
+    margin-bottom: var(--sp-2);
+  }
+
   .pop-effort-btn {
     font-family: var(--mono);
     font-size: var(--fs-xs);
@@ -563,7 +592,7 @@
     border-color: var(--fg);
   }
 
-  .footer :global(.cancel:hover) {
-    background: var(--bg);
+  .footer :global(.cancel:hover:enabled) {
+    background: var(--bg-hover-alt);
   }
 </style>

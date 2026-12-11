@@ -5,7 +5,7 @@ There are two ways in. Most people use the VS Code extension, which installs and
 Either way you need:
 
 - Python 3.10+
-- An API key for an OpenAI-compatible provider, or a local model server (see [Local models](local-models.md))
+- An API key for an OpenAI-compatible provider, a local model server (see [Local models](local-models.md)), or a Claude Pro or Max subscription with Claude Code installed (see [Claude Code](claude-code.md))
 
 ## VS Code extension (recommended)
 
@@ -32,7 +32,7 @@ Progress and pip output go to the **Raggie Server** output channel.
 
 ### 4. Add your API key
 
-The chat opens on a setup page the first time. Add an API key, choose the provider and model, and you are ready. This is the same configuration `raggie setup` writes, see [Configuration](configuration.md).
+The chat opens on a setup page the first time. Add an API key, choose the provider and model, and you are ready. To use your Claude subscription instead, skip the key and follow [Claude Code](claude-code.md). This is the same configuration `raggie setup` writes, see [Configuration](configuration.md).
 
 ### Using it
 
@@ -101,6 +101,8 @@ The wizard runs two steps:
 
 1. **API keys.** Pick a provider from the known list (`deepseek`, `openai`, `z.ai`, `grok`, `qwen`, `moonshot`, `opencode-go`, `opencode-zen`, `litellm`, and the local ones). The base URL is pre-filled from the provider, so you usually just press Enter and paste the key.
 2. **Roles.** Set the model, provider, base URL, context window and reasoning effort for the `code` role.
+
+With a Claude subscription, skip the key step and pick the `claude-code` provider for the role. [Claude Code](claude-code.md) has the full setup.
 
 You can rerun either step on its own later with `raggie keys` and `raggie roles`. If you prefer a browser, `raggie code --web` shows the same setup as a page the first time. Details are in [Configuration](configuration.md).
 

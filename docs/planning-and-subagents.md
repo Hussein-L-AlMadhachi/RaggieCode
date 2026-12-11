@@ -40,7 +40,7 @@ The main session is depth 0. Each dispatched subagent is one deeper than its par
 
 `DispatchSubagent` starts a child agent with its own session and a fresh context window. The child:
 
-- runs with the same role, tools and thinking mode as its parent
+- runs with the same role, tools and thinking mode as its parent, on the role's `subagent_model` when one is set (see [`roles.json`](configuration.md#rolesjson))
 - starts from only the prompt the parent wrote, so it does not consume the parent's context
 - runs to completion before the parent continues (subagents are sequential, never parallel)
 - returns its final answer plus a list of the changes it made

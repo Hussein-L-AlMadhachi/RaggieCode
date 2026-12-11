@@ -10,6 +10,7 @@ frontend as static files and supports interactive mid-turn flows: permission
 requests and free-form agent questions are pushed to the browser as SSE
 frames and answered via ``session/respond_permission`` /
 ``session/respond_ask``. ``chats/list`` / ``chats/open`` / ``chats/history``
+/ ``chats/truncate`` (delete a message and everything after it)
 are web-only extensions on top of ACP for chat management.
 """
 
@@ -42,6 +43,7 @@ _REQUESTS = {
     "chats/open": (None, "open_session"),
     "chats/delete": (None, "delete_chat"),
     "chats/history": (None, "chat_history"),
+    "chats/truncate": (None, "truncate_from_message"),
     "chats/search": (None, "search_messages"),
     "health/stats": (None, "health_stats"),
     "health/report": (None, "health_report"),
@@ -54,6 +56,24 @@ _REQUESTS = {
     "setup/update_role": (None, "setup_update_role"),
     "setup/update_active_role": (None, "update_active_role"),
     "setup/update_key": (None, "setup_update_key"),
+    "setup/codex_status": (None, "setup_codex_status"),
+    "setup/codex_install": (None, "setup_codex_install"),
+    "setup/codex_login": (None, "setup_codex_login"),
+    "setup/codex_login_status": (None, "setup_codex_login_status"),
+    "setup/codex_login_cancel": (None, "setup_codex_login_cancel"),
+    "setup/claude_code_status": (None, "setup_claude_code_status"),
+    "setup/claude_code_install": (None, "setup_claude_code_install"),
+    "setup/claude_code_models": (None, "setup_claude_code_models"),
+    "setup/claude_code_login": (None, "setup_claude_code_login"),
+    "setup/claude_code_login_status": (None, "setup_claude_code_login_status"),
+    "setup/claude_code_login_code": (None, "setup_claude_code_login_code"),
+    "setup/claude_code_login_cancel": (None, "setup_claude_code_login_cancel"),
+    "setup/antigravity_status": (None, "setup_antigravity_status"),
+    "setup/antigravity_models": (None, "setup_antigravity_models"),
+    "setup/antigravity_login": (None, "setup_antigravity_login"),
+    "setup/antigravity_login_status": (None, "setup_antigravity_login_status"),
+    "setup/antigravity_login_code": (None, "setup_antigravity_login_code"),
+    "setup/antigravity_login_cancel": (None, "setup_antigravity_login_cancel"),
     "mcp/list": (None, "mcp_list"),
     "mcp/add": (None, "mcp_add"),
     "mcp/remove": (None, "mcp_remove"),
@@ -111,6 +131,12 @@ class _ChatHistoryParams(BaseModel):
     limit: Optional[int] = None
 
 
+class _ChatTruncateParams(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, coerce_numbers_to_str=True)
+    session_id: str = Field(alias="sessionId")
+    message_id: int = Field(alias="messageId")
+
+
 class _ChatSearchParams(BaseModel):
     query: str
     limit: Optional[int] = None
@@ -145,6 +171,11 @@ class _SetupRoleParams(BaseModel):
     context_window: Optional[int] = Field(default=None, alias="contextWindow")
     reasoning_effort: Optional[str] = Field(default=None, alias="reasoningEffort")
     user_agent: Optional[str] = Field(default=None, alias="userAgent")
+    subagent_model: Optional[str] = Field(default=None, alias="subagentModel")
+
+
+class _LoginCodeParams(BaseModel):
+    code: str = ""
 
 
 class _SetupActiveRoleParams(BaseModel):
@@ -260,6 +291,17 @@ class _HttpClientHub:
         self._put(session_id, {
             "method": "session/handover",
             "params": {"sessionId": session_id, "text": text},
+        })
+
+    async def session_user_message(self, session_id, message_id, **kwargs):
+        """Tell the browser the DB row id of the prompt it just sent.
+
+        Live user bubbles are rendered before the backend stores them, so
+        without this frame the browser cannot address that message (for
+        example to remove it together with everything after it)."""
+        self._put(session_id, {
+            "method": "session/user_message",
+            "params": {"sessionId": session_id, "messageId": message_id},
         })
 
     async def subagent_event(self, session_id, payload, **kwargs):
@@ -605,6 +647,8 @@ def _make_handler(server):
                     kwargs = _model_kwargs(_OpenSessionParams, params)
                 elif method == "chats/delete":
                     kwargs = _model_kwargs(_ChatDeleteParams, params)
+                elif method == "chats/truncate":
+                    kwargs = _model_kwargs(_ChatTruncateParams, params)
                 elif method == "setup/add_key":
                     kwargs = _model_kwargs(_SetupKeyParams, params)
                 elif method == "chats/search":
@@ -613,6 +657,8 @@ def _make_handler(server):
                     kwargs = _model_kwargs(_SetupRemoveKeyParams, params)
                 elif method == "setup/update_role":
                     kwargs = _model_kwargs(_SetupRoleParams, params)
+                elif method in ("setup/claude_code_login_code", "setup/antigravity_login_code"):
+                    kwargs = _model_kwargs(_LoginCodeParams, params)
                 elif method == "setup/update_active_role":
                     kwargs = _model_kwargs(_SetupActiveRoleParams, params)
                 elif method == "setup/update_key":

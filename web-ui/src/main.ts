@@ -2,6 +2,7 @@ import { mount } from 'svelte'
 import './app.css'
 import App from './App.svelte'
 import { isVsCodeHost, onHostMessage, requestServerState } from './lib/bridge'
+import { installCopyShortcut } from './lib/copySelection'
 import { chatStore } from './lib/store.svelte'
 
 // Hosted layout mode: CSS keyed off html.vscode-host sizes the app to fill
@@ -9,6 +10,9 @@ import { chatStore } from './lib/store.svelte'
 // drift that offsets the app in a narrow VS Code panel.
 if (isVsCodeHost()) {
   document.documentElement.classList.add('vscode-host')
+  // The webview iframe cannot write to the clipboard; route Ctrl/Cmd+C
+  // through the extension host. The standalone browser keeps native copy.
+  installCopyShortcut()
 }
 
 // Host-injected actions (VS Code extension host). onHostMessage is a no-op

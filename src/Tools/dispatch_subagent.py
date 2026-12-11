@@ -234,10 +234,15 @@ def handle(arguments, toolcall_id, parent_session_id=None, skip_depth_check=Fals
         from Commands import setup_commands
 
         def first_user_prompt(session_id):
-            """Original prompt of a (resumed) subagent, for the UI header."""
+            """Original prompt of a (resumed) subagent, for the UI header.
+
+            Only a plain string counts: a content-block user message is an
+            image delivery from ReadImage, not the prompt.
+            """
             for msg in load_messages(session_id):
-                if msg.get("role") == "user":
-                    return str(msg.get("content", "") or "")
+                content = msg.get("content")
+                if msg.get("role") == "user" and isinstance(content, str):
+                    return content
             return None
 
         # Subagent sessions that already emitted a start frame; used to close
@@ -331,7 +336,7 @@ def handle(arguments, toolcall_id, parent_session_id=None, skip_depth_check=Fals
                 emit({"phase": "start", "prompt": first_user_prompt(active_session_id),
                       "role": role, "resumed": True})
 
-                subagent = Agent(role=role, chat_id=chat_id, session_id=active_session_id)
+                subagent = Agent(role=role, chat_id=chat_id, session_id=active_session_id, model=_subagent_model(role))
                 setup_toolcalls(subagent.tool_registry)
                 setup_commands(subagent.command_registry)
                 if cancel_check is not None:
@@ -364,7 +369,7 @@ def handle(arguments, toolcall_id, parent_session_id=None, skip_depth_check=Fals
         emit = make_emit(subagent_session_id)
         emit({"phase": "start", "prompt": prompt, "role": role, "resumed": False})
 
-        subagent = Agent(role=role, chat_id=chat_id, session_id=subagent_session_id)
+        subagent = Agent(role=role, chat_id=chat_id, session_id=subagent_session_id, model=_subagent_model(role))
         setup_toolcalls(subagent.tool_registry)
         setup_commands(subagent.command_registry)
         if cancel_check is not None:
@@ -410,3 +415,14 @@ def handle(arguments, toolcall_id, parent_session_id=None, skip_depth_check=Fals
             "content": f"Failed to dispatch subagent: {str(e)}",
             "dispatch_error": True,
         }
+
+
+def _subagent_model(role):
+    """The model subagents of ``role`` run on (its ``subagent_model``)."""
+    from Agent.config import load_roles
+    from Agent.providers import resolve_subagent_model
+
+    try:
+        return resolve_subagent_model(load_roles().get(role) or {}) or None
+    except Exception:
+        return None

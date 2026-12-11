@@ -115,6 +115,20 @@ def handle_roles_command():
             if new_model:
                 role['model'] = new_model
 
+            current_sub = role.get('subagent_model', '') or ''
+            try:
+                new_sub = input(
+                    f"Subagent model [{current_sub or 'default'}] "
+                    f"('-' for default): "
+                ).strip()
+            except (KeyboardInterrupt, EOFError):
+                print()
+                return
+            if new_sub == '-':
+                role['subagent_model'] = ''
+            elif new_sub:
+                role['subagent_model'] = new_sub
+
             # Provider selection (mandatory)   drives API behavior and the
             # default base_url suggestion below.
             from Agent.providers import (
@@ -145,6 +159,72 @@ def handle_roles_command():
                 role['provider'] = inferred
 
             effective_provider = role.get('provider', '') or inferred
+
+            # Claude Code: say now, not at the first message, if the CLI is
+            # missing or signed out. Other providers never get this check.
+            if effective_provider == 'claude-code':
+                from Agent.claude_code import claude_code_status
+                cc_status = claude_code_status(check_updates=False)
+                if cc_status['message']:
+                    print(f"\n{cc_status['message']}")
+                elif cc_status['cli']['loggedIn']:
+                    print("\nClaude Code is installed and signed in.")
+
+                # Other providers' model names mean nothing to Claude Code:
+                # swap them for its defaults and list the choices.
+                from Agent.providers import get_behavior
+                from Agent.claude_code import available_models
+                cc = get_behavior('claude-code')
+                listed = available_models()
+                models = [m for m in listed['models'] if not m.get('more')]
+                def _is_claude(name):
+                    name = (name or '').strip()
+                    return name.startswith('claude-') or name in ('opus', 'sonnet', 'haiku')
+                if not _is_claude(role.get('model')):
+                    role['model'] = cc['default_model']
+                if role.get('subagent_model') and not _is_claude(role['subagent_model']):
+                    role['subagent_model'] = ''
+                print("\nClaude models: " + ", ".join(
+                    f"{m['label']} ({m['id']})" for m in models))
+                if listed['message']:
+                    print(listed['message'])
+                print(f"Main agent: {role['model']}. Subagents: "
+                      f"{role.get('subagent_model') or cc['default_subagent_model']}. "
+                      "Run 'raggie roles' again to change them.")
+            elif effective_provider == 'codex':
+                from Agent.codex import DEFAULT_MODEL, codex_status
+
+                status = codex_status()
+                if status["signedIn"]:
+                    print("\nCodex is installed and signed in with ChatGPT.")
+                if status["message"]:
+                    print(f"\n{status['message']}")
+                if effective_provider != (current_provider or inferred):
+                    role["model"] = new_model or DEFAULT_MODEL
+                    role["subagent_model"] = new_sub if new_sub not in ("", "-") else ""
+                role["base_url"] = suggest_base_url("codex")
+            elif effective_provider == 'antigravity':
+                from Agent.antigravity import antigravity_status, available_models
+                ag_status = antigravity_status()
+                if ag_status['message']:
+                    print(f"\n{ag_status['message']}")
+                elif ag_status['cli']['loggedIn']:
+                    print("\nAntigravity CLI (`agy`) is installed and signed in.")
+
+                from Agent.providers import get_behavior
+                ag = get_behavior('antigravity')
+                listed = available_models()
+                models = [m for m in listed['models'] if not m.get('more')]
+                known_ids = {m['id'] for m in listed['models']}
+                if not role.get('model') or (known_ids and role.get('model') not in known_ids and not str(role.get('model')).startswith('gemini-')):
+                    role['model'] = ag['default_model']
+                print("\nAntigravity models: " + ", ".join(
+                    f"{m['label']} ({m['id']})" for m in models))
+                if listed['message']:
+                    print(listed['message'])
+                print(f"Main agent: {role['model']}. Subagents: "
+                      f"{role.get('subagent_model') or ag['default_subagent_model']}. "
+                      "Run 'raggie roles' again to change them.")
 
             # Base URL selection (optional)   suggest the default for the
             # chosen provider; user can accept it, pick from keys, or override.
@@ -213,8 +293,13 @@ def handle_roles_command():
                         print("Invalid selection, keeping current base URL.")
             else:
                 hint = f" (provider default: {suggested})" if suggested else ""
+                from Agent.providers import requires_api_key
+                if requires_api_key(effective_provider):
+                    hint += " (no keys configured, run 'raggie keys' first)"
+                else:
+                    hint += " (no key needed, press Enter)"
                 try:
-                    new_url = input(f"Base URL [{default_url}]{hint} (no keys configured, run 'raggie keys' first): ").strip()
+                    new_url = input(f"Base URL [{default_url}]{hint}: ").strip()
                 except KeyboardInterrupt:
                     print()
                     return
@@ -261,7 +346,7 @@ def handle_roles_command():
             behavior = get_behavior(effective_provider)
             effort_values = behavior.get('reasoning_effort_values', [])
             if effort_values:
-                effort_default = behavior.get('reasoning_effort_default', '')
+                effort_default = behavior.get('reasoning_effort_default', '') or 'auto'
                 print(f"\nReasoning effort levels: {', '.join(effort_values)}")
                 print(f"  (leave blank to use provider default -> {effort_default})")
                 try:
@@ -340,6 +425,12 @@ def handle_keys_command():
                 continue
             if provider not in KNOWN_PROVIDERS:
                 print(f"Unknown provider '{provider}'.")
+                continue
+            from Agent.providers import requires_api_key
+            if not requires_api_key(provider):
+                login_cmd = "agy login" if provider == "antigravity" else "claude"
+                print(f"'{provider}' needs no API key: it uses your own login "
+                      f"(run `{login_cmd}` once to sign in). Just pick it in a role.")
                 continue
 
             # Autofill base_url from the provider default; user can override.

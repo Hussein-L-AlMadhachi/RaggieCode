@@ -29,6 +29,11 @@ from acp.helpers import (
 import io_backend
 
 MAX_TOOL_OUTPUT_CHARS = 4000
+# Tools that may create a child (subagent) session under the calling session.
+# DispatchSubagent obviously does; ExecuteNextTask delegates each todo task to
+# a subagent too (Tools/todo_list.py calls dispatch_subagent.handle with the
+# ExecuteNextTask toolcall id), so its child session is stored under that id.
+SUBAGENT_DISPATCH_TOOLS = frozenset({"DispatchSubagent", "ExecuteNextTask"})
 
 # Tools whose output is intentionally large (full source, file semantics,
 # call trees, edit diffs). Truncating them for display defeats the purpose of
@@ -102,7 +107,7 @@ def _history_subagent_block(session_id, messages, nested_blocks):
 
     Nested DispatchSubagent calls embed the child session's already-built
     block (kind "subagent") directly in `children`: the child session is
-    resolved via get_child_session_by_toolcall and must have a built block
+    resolved via find_history_child_session and must have a built block
     in nested_blocks (built deepest-first by the caller, no recursion).
     A nested dispatch whose block could not be built is skipped   never
     rendered as a tool row   so a broken child session cannot break its
@@ -112,7 +117,8 @@ def _history_subagent_block(session_id, messages, nested_blocks):
     session can never break history loading.
     """
     from Agent.chat_history_db import (
-        get_child_session_by_toolcall,
+        content_to_text,
+        find_history_child_session,
         get_session_depth,
         get_session_role,
     )
@@ -142,11 +148,7 @@ def _history_subagent_block(session_id, messages, nested_blocks):
         if tool_call_id and msg_role in ("tool", "user"):
             entry = pending_outputs.get(str(tool_call_id))
             if entry is not None:
-                if isinstance(content, list):
-                    content = "\n".join(
-                        str(b.get("text", "")) for b in content if isinstance(b, dict)
-                    )
-                output = content if isinstance(content, str) else str(content or "")
+                output = content_to_text(content)
                 output = _truncate_tool_output(
                     pending_tool_names.get(str(tool_call_id)), output
                 )
@@ -156,8 +158,8 @@ def _history_subagent_block(session_id, messages, nested_blocks):
                     errored = True
             continue
 
-        if msg_role == "user" and prompt is None:
-            prompt = content if isinstance(content, str) else str(content or "")
+        if msg_role == "user" and prompt is None and isinstance(content, str):
+            prompt = content
         elif msg_role == "assistant":
             # Persisted reasoning (save_message stores reasoning_content on
             # every assistant message that carries it) renders as a thought
@@ -178,12 +180,12 @@ def _history_subagent_block(session_id, messages, nested_blocks):
                 child_seq += 1
                 fallback_id = f"{session_id}-tool-{child_seq}"
                 real_id = str(tc.get("id") or fallback_id)
-                if name == "DispatchSubagent":
+                if name in SUBAGENT_DISPATCH_TOOLS:
                     # Embed the child session's already-built nested block
                     # (kind "subagent"); a failed/unresolvable child is
                     # skipped, never rendered as a tool row.
                     try:
-                        nested_child = get_child_session_by_toolcall(session_id, real_id)
+                        nested_child = find_history_child_session(session_id, real_id)
                     except Exception as err:
                         print(
                             f"[raggie-acp] subagent history lookup failed: {err}",
@@ -224,14 +226,18 @@ def _history_subagent_block(session_id, messages, nested_blocks):
 
 
 def _history_subagent_entries(parent_session_id, toolcall_id):
-    """The root subagent block for a DispatchSubagent tool call, as a list.
+    """The root subagent block for a subagent-dispatching tool call, as a list.
+
+    Works for DispatchSubagent and ExecuteNextTask (todo tasks are delegated
+    to subagents under the ExecuteNextTask toolcall id).
 
     Builds the whole nested subagent subtree iteratively (no recursion):
     a breadth-first discovery pass starts from
-    get_child_session_by_toolcall(parent_session_id, toolcall_id), caches
+    find_history_child_session(parent_session_id, toolcall_id), caches
     each discovered session's load_messages result (one DB read per
-    session) and queues deeper sessions discovered via DispatchSubagent
-    tool calls (resolved with get_child_session_by_toolcall per child).
+    session) and queues deeper sessions discovered via DispatchSubagent or
+    ExecuteNextTask tool calls (resolved with find_history_child_session
+    per child).
     Blocks are then built deepest-first by iterating the discovery order
     in reverse, so every nested block exists in the blocks dict before
     its parent embeds it from there.
@@ -240,10 +246,10 @@ def _history_subagent_entries(parent_session_id, toolcall_id):
     history loading is never broken; a broken child session only prunes
     its own subtree and never breaks its ancestors.
     """
-    from Agent.chat_history_db import get_child_session_by_toolcall, load_messages
+    from Agent.chat_history_db import find_history_child_session, load_messages
 
     try:
-        root = get_child_session_by_toolcall(parent_session_id, toolcall_id)
+        root = find_history_child_session(parent_session_id, toolcall_id)
         if root is None:
             return []
         root_id = root["id"]
@@ -268,13 +274,13 @@ def _history_subagent_entries(parent_session_id, toolcall_id):
                     continue
                 for tc in msg.get("tool_calls") or []:
                     func = (tc.get("function") or {}) if isinstance(tc, dict) else {}
-                    if (func.get("name") or "unknown tool") != "DispatchSubagent":
+                    if (func.get("name") or "unknown tool") not in SUBAGENT_DISPATCH_TOOLS:
                         continue
                     nested_id = str(tc.get("id") or "")
                     if not nested_id:
                         continue
                     try:
-                        nested_child = get_child_session_by_toolcall(sid, nested_id)
+                        nested_child = find_history_child_session(sid, nested_id)
                     except Exception:
                         continue
                     if nested_child is not None and nested_child["id"] not in messages_by_sid:
@@ -298,15 +304,21 @@ def _history_display_entries(page):
     """Turn a chronological chunk of raw DB messages into web-UI entries.
 
     Reconstructs tool calls from the persisted OpenAI-style tool_calls and
-    attaches each stored tool response (role "tool", or a user-role vision
-    response linked by tool_call_id) as the matching tool call's output.
+    attaches each stored tool response (role "tool", or a legacy user-role
+    vision response linked by tool_call_id) as the matching tool call's output.
+    Image content blocks are flattened to a short marker so no base64 payload
+    ever reaches the browser.
     The machine-generated handover prompt is hidden; the agent-written
     handover document carries handover=True.
 
     DispatchSubagent tool calls are replaced by their reconstructed subagent
     block(s) so chat history shows the same nested streaming view as the
-    live turn.
+    live turn. ExecuteNextTask delegates each todo task to a subagent too,
+    so its block(s) are appended right after its tool entry (the row keeps
+    the task input/output).
     """
+    from Agent.chat_history_db import content_to_text
+
     entries = []
     # tool_call_id (from assistant tool_calls) -> entry awaiting its output
     pending_outputs = {}
@@ -320,12 +332,7 @@ def _history_display_entries(page):
             # A tool response: attach as output to its tool call entry.
             entry = pending_outputs.get(str(tool_call_id))
             if entry is not None:
-                if isinstance(content, list):
-                    content = "\n".join(
-                        str(block.get("text", "")) for block in content
-                        if isinstance(block, dict)
-                    )
-                output = content if isinstance(content, str) else str(content or "")
+                output = content_to_text(content)
                 output = _truncate_tool_output(
                     pending_tool_names.get(str(tool_call_id)), output
                 )
@@ -339,6 +346,11 @@ def _history_display_entries(page):
             continue
 
         if role == "user":
+            # A content-block user message is the image handed to the model by
+            # ReadImage; the tool row above already reports that, so it is not
+            # rendered as a second, user-authored bubble.
+            if isinstance(content, list):
+                continue
             entry = {"id": msg["id"], "role": "user", "text": str(content)}
             if msg.get("kind") == "handover_doc":
                 entry["handover"] = True
@@ -350,11 +362,12 @@ def _history_display_entries(page):
                 func = (tc.get("function") or {}) if isinstance(tc, dict) else {}
                 name = func.get("name") or "unknown tool"
                 tool_id = str(msg["id"]) + "-" + str(idx)
-                if name == "DispatchSubagent":
+                blocks = []
+                if name in SUBAGENT_DISPATCH_TOOLS:
                     blocks = _history_subagent_entries(
                         msg.get("session_id"), str(tc.get("id") or tool_id)
                     )
-                    if blocks:
+                    if blocks and name == "DispatchSubagent":
                         # The block already carries prompt, tool work and the
                         # response   no separate flat tool entry needed.
                         entries.extend(blocks)
@@ -371,6 +384,12 @@ def _history_display_entries(page):
                 if tc.get("id"):
                     pending_outputs[str(tc.get("id"))] = entry
                     pending_tool_names[str(tc.get("id"))] = name
+                if blocks:
+                    # ExecuteNextTask both runs the todo task and dispatches a
+                    # subagent: keep its tool row (task input + output) and
+                    # append the reconstructed run after it, in the same order
+                    # the live stream showed them.
+                    entries.extend(blocks)
     return entries
 
 
@@ -388,6 +407,7 @@ class _Session:
         "cancel_event",
         "current_tool_call_id",
         "tool_seq",
+        "running",
     )
 
     def __init__(self, session_id, agent):
@@ -396,6 +416,9 @@ class _Session:
         self.cancel_event = threading.Event()
         self.current_tool_call_id = None
         self.tool_seq = 0
+        # True while a turn is executing, so a concurrent history
+        # truncation can be refused instead of racing the worker.
+        self.running = False
 
 
 class RaggieACPAgent:
@@ -560,11 +583,13 @@ class RaggieACPAgent:
             )
         try:
             session.cancel_event.clear()
+            session.running = True
             loop = asyncio.get_running_loop()
             self._loop = loop
             stop_reason = await loop.run_in_executor(None, self._pump_resume, session)
             return schema.PromptResponse(stop_reason=stop_reason)
         finally:
+            session.running = False
             chat_lock.release(session.agent.chat_id)
 
     async def _await_quiet_turn(self, previous):
@@ -604,11 +629,13 @@ class RaggieACPAgent:
             )
         try:
             session.cancel_event.clear()
+            session.running = True
             loop = asyncio.get_running_loop()
             self._loop = loop
             stop_reason = await loop.run_in_executor(None, self._pump, session, text)
             return schema.PromptResponse(stop_reason=stop_reason)
         finally:
+            session.running = False
             chat_lock.release(session.agent.chat_id)
 
     async def cancel(self, session_id, **kwargs):
@@ -680,6 +707,59 @@ class RaggieACPAgent:
             return {"ok": True}
 
         return await asyncio.get_running_loop().run_in_executor(None, _delete)
+
+    async def truncate_from_message(self, session_id, message_id, **kwargs):
+        """Delete a message and everything after it in the chat.
+
+        Truncates the transcript at ``message_id``: the target message plus
+        every later message is removed, cascading to subagent sessions. No
+        code revert happens here; use the ``/undo`` command to roll the
+        project back. Refused while a turn is running on the session.
+        """
+        session = self.sessions.get(session_id)
+        if session is None:
+            raise acp.RequestError.invalid_params({"detail": f"unknown session '{session_id}'"})
+        if session.running:
+            raise acp.RequestError.invalid_params(
+                {"detail": "a turn is running; wait for it to finish"}
+            )
+
+        try:
+            message_id = int(message_id)
+        except (TypeError, ValueError):
+            raise acp.RequestError.invalid_params({"detail": f"invalid message id '{message_id}'"})
+
+        from Agent import chat_lock
+        chat_id = session.agent.chat_id
+        if not chat_lock.acquire(chat_id):
+            raise acp.RequestError.invalid_params(
+                {"detail": f"chat {chat_id} is in use by another raggie instance"}
+            )
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                None, self._truncate_from_message_sync, session, message_id
+            )
+        finally:
+            chat_lock.release(chat_id)
+
+    def _truncate_from_message_sync(self, session, message_id):
+        """Worker for truncate_from_message; runs in the executor thread."""
+        from Agent.chat_history_db import message_in_chat, truncate_chat_from_message
+
+        agent = session.agent
+        if not message_in_chat(agent.chat_id, message_id):
+            raise acp.RequestError.invalid_params({"detail": f"unknown message '{message_id}'"})
+
+        truncated = truncate_chat_from_message(agent.chat_id, message_id)
+
+        agent.reload_chat_history()
+        # An emptied chat regenerates its title on the next turn.
+        agent.is_new_session = len(agent.chat_history) <= 1
+
+        return {
+            "deleted": int(truncated.get("deleted", 0)),
+            "subagentSessions": int(truncated.get("subagentSessions", 0)),
+        }
 
     async def search_messages(self, query, limit=None, **kwargs):
         """Full-text search over user messages (FTS5) for the web UI.
@@ -845,7 +925,9 @@ class RaggieACPAgent:
         Only masked keys are returned   never the raw secrets.
         """
         from Agent.config import load_keys, load_roles
-        from Agent.providers import KNOWN_PROVIDERS, parse_key_id, suggest_base_url, get_behavior
+        from Agent.providers import (
+            KNOWN_PROVIDERS, parse_key_id, suggest_base_url, get_behavior, requires_api_key, provider_models,
+        )
 
         def _build():
             try:
@@ -877,6 +959,9 @@ class RaggieACPAgent:
                     "contextWindow": cfg.get("context_window") or "",
                     "reasoningEffort": cfg.get("reasoning_effort") or "auto",
                     "userAgent": cfg.get("user_agent") or "",
+                    # Blank: claude-code uses sonnet, other providers reuse
+                    # the role's own model.
+                    "subagentModel": cfg.get("subagent_model") or "",
                 }
                 for name, cfg in roles.items()
             ]
@@ -895,6 +980,14 @@ class RaggieACPAgent:
                     "name": p,
                     "baseUrl": suggest_base_url(p),
                     "reasoningEffortValues": effort_values or ["auto"],
+                    # False for providers that sign in on their own
+                    # (claude-code): no key form, always offered for roles.
+                    "requiresApiKey": requires_api_key(p),
+                    # Model ids for the setup page selectors ([] = free text),
+                    # and what a blank model / subagent model falls back to.
+                    "models": provider_models(p),
+                    "defaultModel": (behavior or {}).get("default_model", "") or "",
+                    "defaultSubagentModel": (behavior or {}).get("default_subagent_model", "") or "",
                 })
 
             # Setup is complete when there is at least one API key and
@@ -902,8 +995,12 @@ class RaggieACPAgent:
             roles_ready = bool(roles) and all(
                 cfg.get("model") and cfg.get("base_url") for cfg in roles.values()
             )
+            # Keyless providers (claude-code) log in on their own.
+            keys_ready = bool(keys) or all(
+                not requires_api_key(cfg.get("provider", "")) for cfg in roles.values()
+            )
             return {
-                "setupComplete": bool(keys) and roles_ready,
+                "setupComplete": keys_ready and roles_ready,
                 "keys": key_list,
                 "roles": role_list,
                 "providers": provider_options,
@@ -954,7 +1051,8 @@ class RaggieACPAgent:
         return await asyncio.get_running_loop().run_in_executor(None, _remove)
 
     async def setup_update_role(self, role, model=None, base_url=None, provider=None,
-                                context_window=None, reasoning_effort=None, user_agent=None, **kwargs):
+                                context_window=None, reasoning_effort=None, user_agent=None,
+                                subagent_model=None, **kwargs):
         from Agent.config import load_roles, save_roles
 
         def _update():
@@ -978,6 +1076,8 @@ class RaggieACPAgent:
                 cfg["reasoning"] = bool(effort)
             if user_agent is not None:
                 cfg["user_agent"] = (user_agent or "").strip()
+            if subagent_model is not None:
+                cfg["subagent_model"] = (subagent_model or "").strip()
             save_roles(roles)
             return {"ok": True}
 
@@ -1066,6 +1166,106 @@ class RaggieACPAgent:
         return await asyncio.get_running_loop().run_in_executor(None, _update)
 
     # -- MCP server management (web UI) ----------------------------------
+
+    async def setup_codex_status(self, **kwargs):
+        from Agent.codex import codex_status
+
+        return await asyncio.to_thread(codex_status)
+
+    async def setup_codex_install(self, **kwargs):
+        from Agent.codex import install_sdk
+
+        return await asyncio.to_thread(install_sdk)
+
+    async def setup_codex_login(self, **kwargs):
+        from Agent.codex import start_login
+
+        return start_login()
+
+    async def setup_codex_login_status(self, **kwargs):
+        from Agent.codex import login_status
+
+        return login_status()
+
+    async def setup_codex_login_cancel(self, **kwargs):
+        from Agent.codex import cancel_login
+
+        return cancel_login()
+
+    async def setup_claude_code_status(self, **kwargs):
+        """Claude Code support for the setup page: SDK version, newest
+        compatible version on PyPI, and whether the CLI is signed in."""
+        from Agent.claude_code import claude_code_status
+
+        return await asyncio.get_running_loop().run_in_executor(None, claude_code_status)
+
+    async def setup_claude_code_models(self, **kwargs):
+        """Models the user's Claude plan offers, for the model selectors."""
+        from Agent.claude_code import available_models
+
+        return await asyncio.get_running_loop().run_in_executor(None, available_models)
+
+    async def setup_claude_code_login(self, **kwargs):
+        """Start Claude Code's own sign-in (opens claude.ai in the browser)."""
+        from Agent.claude_code import start_login
+
+        return await asyncio.get_running_loop().run_in_executor(None, start_login)
+
+    async def setup_claude_code_login_status(self, **kwargs):
+        from Agent.claude_code import login_status
+
+        return login_status()
+
+    async def setup_claude_code_login_code(self, code="", **kwargs):
+        """Pass the code from the sign-in page to the waiting CLI."""
+        from Agent.claude_code import submit_login_code
+
+        return await asyncio.get_running_loop().run_in_executor(None, submit_login_code, code)
+
+    async def setup_claude_code_login_cancel(self, **kwargs):
+        from Agent.claude_code import cancel_login
+
+        return await asyncio.get_running_loop().run_in_executor(None, cancel_login)
+
+    async def setup_claude_code_install(self, **kwargs):
+        """Install or update the Claude Agent SDK (setup page button)."""
+        from Agent.claude_code import install_sdk
+
+        return await asyncio.get_running_loop().run_in_executor(None, install_sdk)
+
+    async def setup_antigravity_status(self, **kwargs):
+        """Antigravity CLI status for the setup page: installed, version, signed in."""
+        from Agent.antigravity import antigravity_status
+
+        return await asyncio.get_running_loop().run_in_executor(None, antigravity_status)
+
+    async def setup_antigravity_models(self, **kwargs):
+        """Models available to the user's Antigravity account."""
+        from Agent.antigravity import available_models
+
+        return await asyncio.get_running_loop().run_in_executor(None, available_models)
+
+    async def setup_antigravity_login(self, **kwargs):
+        """Start Antigravity sign-in (`agy login --no-browser`)."""
+        from Agent.antigravity import start_login
+
+        return await asyncio.get_running_loop().run_in_executor(None, start_login)
+
+    async def setup_antigravity_login_status(self, **kwargs):
+        from Agent.antigravity import login_status
+
+        return login_status()
+
+    async def setup_antigravity_login_code(self, code="", **kwargs):
+        """Pass the authorization code from Google sign-in to the waiting CLI."""
+        from Agent.antigravity import submit_login_code
+
+        return await asyncio.get_running_loop().run_in_executor(None, submit_login_code, code)
+
+    async def setup_antigravity_login_cancel(self, **kwargs):
+        from Agent.antigravity import cancel_login
+
+        return await asyncio.get_running_loop().run_in_executor(None, cancel_login)
 
     async def mcp_list(self, **kwargs):
         """List configured MCP servers for the web UI settings page.
@@ -1377,6 +1577,15 @@ class RaggieACPAgent:
                 # stdio mode: command output was never forwarded before, but
                 # keep it visible on the redirected protocol stderr.
                 print(event[1], file=sys.stderr)
+
+        elif kind == "user_message_saved":
+            # Web mode: report the stored row id so the browser can address
+            # the prompt bubble it rendered before this turn started.
+            send_user_message = getattr(self._conn, "session_user_message", None)
+            if callable(send_user_message):
+                asyncio.run_coroutine_threadsafe(
+                    send_user_message(session.session_id, event[1]), self._loop
+                ).result()
 
         elif kind == "health_stats":
             send_health = getattr(self._conn, "health_stats", None)

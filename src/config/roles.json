@@ -15,6 +15,7 @@
             "SetSkill",
             "GetSkill",
             "SearchAllFilesContent",
+            "ReadImage",
             "WebFetch",
             "WebSearch",
             "DispatchSubagent",

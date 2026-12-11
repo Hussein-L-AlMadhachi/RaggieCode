@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "raggiecode"
-version = "1.0.2"
+version = "1.1.0"
 description = "AI Coding Agent"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -35,7 +35,16 @@ dependencies = [
     "mcp==2.0.0",
     "yoyo-migrations>=9.0.0",
     "pyyaml==6.0.3",
+    "pillow>=10.0.0",
 ]
+
+[project.optional-dependencies]
+# The "claude-code" provider. Optional because the wheel bundles the Claude
+# Code CLI (~185 MB download); the setup page installs/updates it on demand.
+# Keep in sync with SDK_REQUIREMENT in src/Agent/claude_code.py.
+claude-code = ["claude-agent-sdk>=0.2.190,<0.3"]
+# Optional SDK and bundled Codex runtime. Keep in sync with Agent/codex.py.
+codex = ["openai-codex>=0.177.1,<0.178"]
 
 [project.scripts]
 raggie = "raggie:main"

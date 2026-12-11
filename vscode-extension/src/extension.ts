@@ -140,7 +140,7 @@ async function handleBackendBehind(
       void vscode.window.showInformationMessage(
         `Raggie Code updated to ${expected}. Restarting the server...`
       );
-      await serverManager.restart();
+      await serverManager.restart(true);
     } catch (err) {
       void vscode.window.showErrorMessage(
         `Raggie Code update failed: ${String(err)}`

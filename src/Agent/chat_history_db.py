@@ -198,13 +198,22 @@ def search_user_messages(query: str, role: str, limit: int = 10) -> List[Dict]:
             "\x02", "\x03",
             match_query,
             role,
-            int(limit),
+            # Over-fetch: image messages are filtered out below (they are
+            # user-role rows whose indexed text is base64 noise).
+            int(limit) * 4,
         ),
     )
 
     results = []
     for row in cursor.fetchall():
+        if len(results) >= limit:
+            break
         chat_id, title, message_id, _content, snippet_text, updated_at = row
+
+        # A vision message is a user-role row whose content is a block list;
+        # searching it would surface a base64 snippet. Skip it.
+        if isinstance(stored_content_blocks(_content), list):
+            continue
 
         # Snippet markers travel via the FTS function; any message content that
         # looks like markup is neutralized by HTML-escaping everything, then only
@@ -363,7 +372,9 @@ def get_chat_preview(chat_id: int) -> Optional[Dict]:
 
     if not row:
         return None
-    return {"role": row[0], "text": row[1]}
+    # A vision message stores a content-block list; never hand the raw JSON
+    # (and its base64 payload) to a chat-list preview.
+    return {"role": row[0], "text": content_to_text(stored_content_blocks(row[1]))}
 
 
 def create_session(chat_id: int, parent_session_id: Optional[int] = None, toolcall_id: Optional[str] = None, thinking_mode: Optional[int] = None, depth: int = 0) -> int:
@@ -411,8 +422,12 @@ def get_or_create_session(chat_id: int, parent_session_id: Optional[int] = None,
     return session_id
 
 
-def save_message(session_id: int, message: Dict):
-    """Save a message to the database."""
+def save_message(session_id: int, message: Dict) -> Optional[int]:
+    """Save a message to the database and return its row id.
+
+    The id lets streaming consumers (the web UI) address exactly the message
+    they just rendered, e.g. to remove it together with everything after it.
+    """
     conn = _get_conn()
     cursor = conn.cursor()
     
@@ -448,7 +463,8 @@ def save_message(session_id: int, message: Dict):
         INSERT INTO messages (session_id, role, content, tool_calls, tool_call_id, reasoning_content)
         VALUES (?, ?, ?, ?, ?, ?)
     """, (session_id, role, content, tool_calls_json, tool_call_id, reasoning_content_str))
-    
+    message_id = cursor.lastrowid
+
     # Update session's updated_at timestamp
     cursor.execute("""
         UPDATE sessions
@@ -465,6 +481,7 @@ def save_message(session_id: int, message: Dict):
     
     conn.commit()
     conn.close()
+    return message_id
 
 
 def load_messages_page(session_ids, before_id=None, limit=30):
@@ -586,6 +603,87 @@ def load_messages_page(session_ids, before_id=None, limit=30):
 HANDOVER_PROMPT_PREFIX = "Without using any more tool calls, give me a handover instruction"
 
 
+def _human_size(size: int) -> str:
+    """Short human-readable byte size for image markers."""
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def _image_block_marker(block: Dict) -> str:
+    """One-line marker for an image content block.
+
+    Never returns the base64 payload: a terminal print or a web-UI entry that
+    carried it would dump megabytes of noise.
+    """
+    image_url = block.get("image_url")
+    if isinstance(image_url, dict):
+        url = str(image_url.get("url", ""))
+    elif isinstance(image_url, str):
+        url = image_url
+    else:
+        url = ""
+    if not url:
+        return "[image]"
+    if not url.startswith("data:"):
+        return f"[image: {url}]"
+    header, _, payload = url.partition(",")
+    mime = header[len("data:"):].split(";")[0] or "image"
+    return f"[image: {mime}, {_human_size(len(payload) * 3 // 4)}]"
+
+
+def stored_content_blocks(raw):
+    """Parse a stored content string back into a content-block list if it is one.
+
+    Vision messages are persisted as a JSON list of blocks; any other JSON
+    value (a tool result that happens to be valid JSON, like a package.json
+    dump) is returned as the original string so it is never mistaken for
+    content blocks.
+    """
+    if not isinstance(raw, str):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return raw
+    if (
+        isinstance(parsed, list)
+        and parsed
+        and all(isinstance(item, dict) and "type" in item for item in parsed)
+    ):
+        return parsed
+    return raw
+
+
+def content_to_text(content) -> str:
+    """Flatten a message content (string or content-block list) to plain text.
+
+    Vision messages store a block list; everything that prints history or
+    forwards it as text must go through this so the image becomes a short
+    marker instead of a base64 blob.
+    """
+    if content is None:
+        return ""
+    if not isinstance(content, list):
+        return content if isinstance(content, str) else str(content)
+
+    parts = []
+    for block in content:
+        if not isinstance(block, dict):
+            parts.append(str(block))
+            continue
+        block_type = block.get("type")
+        if block_type in ("text", "input_text"):
+            parts.append(str(block.get("text", "")))
+        elif block_type in ("image_url", "image", "input_image"):
+            parts.append(_image_block_marker(block))
+        else:
+            parts.append(f"[{block_type or 'block'}]")
+    return "\n".join(part for part in parts if part)
+
+
 def _handover_message_kind(role, content, handover_text_for_session):
     """Classify a handover-related message, or return None.
 
@@ -601,6 +699,36 @@ def _handover_message_kind(role, content, handover_text_for_session):
     return None
 
 
+def _expand_legacy_vision_answer(msg: Dict) -> List[Dict]:
+    """Split a legacy vision tool response into a tool message + image message.
+
+    Older versions answered a ReadImage call with a single user-role message
+    that carried both the image blocks and the tool_call_id. Strict providers
+    reject a tool_call_id on a user message (and an unanswered tool call), so
+    the stored message is rewritten in the current shape: a plain text tool
+    response followed by a user message holding the image blocks.
+    """
+    if msg.get("role") != "user" or not msg.get("tool_call_id"):
+        return [msg]
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return [msg]
+
+    text = "\n".join(
+        str(block.get("text", ""))
+        for block in content
+        if isinstance(block, dict) and block.get("type") in ("text", "input_text")
+    ).strip()
+    return [
+        {
+            "role": "tool",
+            "tool_call_id": msg["tool_call_id"],
+            "content": text or "Image loaded.",
+        },
+        {"role": "user", "content": content},
+    ]
+
+
 def repair_message_sequence(messages: List[Dict]) -> List[Dict]:
     """Move each tool response to directly follow the assistant message that requested it.
 
@@ -614,12 +742,20 @@ def repair_message_sequence(messages: List[Dict]) -> List[Dict]:
     dangling behind, which the API rejects with "Messages with role 'tool'
     must be a response to a preceding message with 'tool_calls'". Such
     duplicates are dropped: only the first response is kept.
+
+    Legacy vision answers (role "user" plus a tool_call_id) are expanded into
+    the current tool-message + image-message pair first, so histories written
+    by older versions stay sendable to every provider.
     """
+    expanded = []
+    for msg in messages:
+        expanded.extend(_expand_legacy_vision_answer(msg))
+
     result = []
     owner = {}   # tool_call_id -> position of owning assistant message in result
     placed = {}  # assistant position -> number of its tool responses already placed
     answered = set()  # tool_call_ids that already have a response placed
-    for msg in messages:
+    for msg in expanded:
         tool_call_id = msg.get("tool_call_id")
         if tool_call_id is not None:
             # A duplicate tool response can never be sent to the API, so drop
@@ -654,8 +790,9 @@ def validate_message_sequence(messages: List[Dict]) -> List[str]:
     Checks the two invariants the chat API enforces:
     - content must be a string or a content-block list
     - every assistant tool_calls entry must be answered by a tool response
-      (role "tool", or role "user" with tool_call_id for vision outputs) before
-      any other message follows
+      (role "tool", or role "user" with tool_call_id for a legacy vision
+      answer that repair_message_sequence would split) before any other
+      message follows
     """
     errors = []
     pending: List[str] = []
@@ -772,6 +909,122 @@ def delete_chat(chat_id: int):
     conn.close()
 
 
+def _message_tool_call_ids(tool_calls_json) -> List[str]:
+    """Extract the ids of the tool calls stored in a message's tool_calls JSON."""
+    if not tool_calls_json:
+        return []
+    try:
+        parsed = json.loads(tool_calls_json)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    ids = []
+    for call in parsed:
+        if isinstance(call, dict) and call.get("id"):
+            ids.append(str(call["id"]))
+    return ids
+
+
+def truncate_chat_from_message(chat_id: int, message_id: int) -> Dict[str, int]:
+    """Delete *message_id* and every later message of a chat, cascading to subagents.
+
+    Message ids are globally increasing, so `id >= message_id` is the
+    truncation point. Only the chat's main sessions (`parent_session_id IS
+    NULL`) define that point: a handover chain holds several main sessions for
+    the same chat, and all of their later messages are deleted.
+
+    Deleting an assistant message that dispatched a subagent invalidates the
+    child session with it. Every tool call id found in the deleted messages is
+    looked up as `sessions.toolcall_id` for the same chat; each matching child
+    session has ALL of its messages deleted and its own tool call ids collected
+    (nested subagents), and its session row is removed once the whole worklist
+    has been walked. That cascade runs as an explicit loop, never recursion.
+
+    SQLite FTS triggers keep the search index in sync on delete, and the
+    foreign keys from `_get_conn()` clean up child tables, so nothing else
+    needs deleting here.
+
+    Returns {"deleted": <messages deleted>, "subagentSessions": <child session rows deleted>}.
+    """
+    conn = _get_conn()
+    cursor = conn.cursor()
+
+    # Collect the tool calls of everything at or after the truncation point
+    # before deleting, so dispatched subagent sessions can be found.
+    cursor.execute("""
+        SELECT m.tool_calls
+        FROM messages m
+        JOIN sessions s ON s.id = m.session_id
+        WHERE s.chat_id = ? AND s.parent_session_id IS NULL AND m.id >= ?
+    """, (chat_id, message_id))
+
+    pending_tool_calls = set()
+    for row in cursor.fetchall():
+        pending_tool_calls.update(_message_tool_call_ids(row[0]))
+
+    cursor.execute("""
+        DELETE FROM messages
+        WHERE session_id IN (
+            SELECT id FROM sessions WHERE chat_id = ? AND parent_session_id IS NULL
+        ) AND id >= ?
+    """, (chat_id, message_id))
+    deleted = cursor.rowcount
+
+    # Iterative cascade over child sessions; a session is handled at most once.
+    handled_sessions = []
+    handled_set = set()
+    while pending_tool_calls:
+        toolcall_id = pending_tool_calls.pop()
+        cursor.execute("""
+            SELECT id FROM sessions
+            WHERE chat_id = ? AND toolcall_id = ?
+        """, (chat_id, toolcall_id))
+
+        for row in cursor.fetchall():
+            child_id = row[0]
+            if child_id in handled_set:
+                continue
+            handled_set.add(child_id)
+
+            cursor.execute("""
+                SELECT tool_calls FROM messages WHERE session_id = ?
+            """, (child_id,))
+            for message_row in cursor.fetchall():
+                pending_tool_calls.update(_message_tool_call_ids(message_row[0]))
+
+            cursor.execute("DELETE FROM messages WHERE session_id = ?", (child_id,))
+            deleted += cursor.rowcount
+            handled_sessions.append(child_id)
+
+    # Session rows go last: deleting a parent session cascades to its children
+    # (and their messages), which would cut the walk short before every
+    # reachable grandchild session had its own messages collected and deleted.
+    for child_id in handled_sessions:
+        cursor.execute("DELETE FROM sessions WHERE id = ?", (child_id,))
+    subagent_sessions = len(handled_sessions)
+
+    conn.commit()
+    conn.close()
+
+    return {"deleted": deleted, "subagentSessions": subagent_sessions}
+
+
+def message_in_chat(chat_id: int, message_id: int) -> bool:
+    """True when the message exists and its session belongs to *chat_id*."""
+    conn = _get_conn()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT 1
+        FROM messages m
+        JOIN sessions s ON s.id = m.session_id
+        WHERE m.id = ? AND s.chat_id = ?
+    """, (message_id, chat_id))
+    found = cursor.fetchone() is not None
+    conn.close()
+    return found
+
+
 def get_session_role(session_id: int) -> Optional[str]:
     """Get the role associated with a session by joining sessions -> chats."""
     conn = _get_conn()
@@ -839,6 +1092,94 @@ def get_child_session_by_toolcall(parent_session_id: int, toolcall_id: str) -> O
         "parent_session_id": row[2],
         "toolcall_id": row[3],
     }
+
+
+# Toolcall id prefix the claude-code provider used before it ran raggie tools
+# under the real tool_use id ("claude-code-<Tool>", later with a "-<hex>"
+# suffix as a fallback). Child sessions filed under it do not match the
+# tool_use id stored in the parent's history.
+_LEGACY_TOOLCALL_PREFIX = "claude-code-"
+_CHILD_DISPATCH_TOOLS = ("DispatchSubagent", "ExecuteNextTask")
+
+
+def find_history_child_session(parent_session_id: int, toolcall_id: str) -> Optional[Dict]:
+    """Child session of a dispatching tool call, for rebuilding history.
+
+    Exact toolcall id match first. Failing that, child sessions filed under a
+    legacy claude-code id are paired with the parent's dispatch tool calls
+    from the stored history: in order, each legacy child goes to the earliest
+    unclaimed call of the same tool whose result was stored no earlier than
+    the child session was created. Not for resuming work (use
+    get_child_session_by_toolcall there).
+    """
+    exact = get_child_session_by_toolcall(parent_session_id, toolcall_id)
+    if exact is not None:
+        return exact
+
+    conn = _get_conn()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, chat_id, parent_session_id, toolcall_id, created_at
+            FROM sessions
+            WHERE parent_session_id = ?
+            ORDER BY id
+        """, (parent_session_id,))
+        children = cursor.fetchall()
+        legacy = [r for r in children if str(r[3] or "").startswith(_LEGACY_TOOLCALL_PREFIX)]
+        if not legacy:
+            return None
+        linked_ids = {str(r[3]) for r in children if r[3]}
+
+        cursor.execute("""
+            SELECT role, tool_calls, tool_call_id, timestamp
+            FROM messages
+            WHERE session_id = ?
+            ORDER BY id
+        """, (parent_session_id,))
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+
+    calls = []           # [tool_use id, tool name], in call order
+    result_ts = {}       # tool_use id -> timestamp of its stored result
+    for role, tool_calls_json, result_for, timestamp in rows:
+        if role == "tool" and result_for:
+            result_ts[str(result_for)] = str(timestamp or "")
+            continue
+        if role != "assistant" or not tool_calls_json:
+            continue
+        try:
+            tool_calls = json.loads(tool_calls_json)
+        except (TypeError, ValueError):
+            continue
+        for tc in tool_calls or []:
+            if not isinstance(tc, dict):
+                continue
+            name = (tc.get("function") or {}).get("name")
+            call_id = str(tc.get("id") or "")
+            if name in _CHILD_DISPATCH_TOOLS and call_id and call_id not in linked_ids:
+                calls.append([call_id, name])
+
+    claimed = set()
+    for child_id, chat_id, parent_id, child_toolcall, created_at in legacy:
+        tool = str(child_toolcall)[len(_LEGACY_TOOLCALL_PREFIX):].split("-", 1)[0]
+        for call_id, name in calls:
+            if call_id in claimed or name != tool:
+                continue
+            finished = result_ts.get(call_id)
+            if finished and created_at and finished < str(created_at):
+                continue
+            claimed.add(call_id)
+            if call_id == toolcall_id:
+                return {
+                    "id": child_id,
+                    "chat_id": chat_id,
+                    "parent_session_id": parent_id,
+                    "toolcall_id": child_toolcall,
+                }
+            break
+    return None
 
 
 def resolve_session_id(session_id: int) -> int:

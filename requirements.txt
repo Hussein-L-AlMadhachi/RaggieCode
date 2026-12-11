@@ -21,3 +21,6 @@ ddgs
 dulwich
 ripgrep_rs
 pyyaml==6.0.3
+pillow>=10.0.0
+# Optional, for the claude-code provider (or install from the setup page):
+# claude-agent-sdk>=0.2.190,<0.3
