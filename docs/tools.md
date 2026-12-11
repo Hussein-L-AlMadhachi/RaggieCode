@@ -1,6 +1,6 @@
 # Tools
 
-Raggie ships 32 built-in tools. A role uses the ones listed in its `tools` array in `roles.json`. The default `code` role enables 30 of them. `Document` and `ReadImage` are opt-in: add their names to the role's `tools` list to enable them.
+Raggie ships 32 built-in tools. A role uses the ones listed in its `tools` array in `roles.json`. The default `code` role enables 31 of them. `Document` is opt-in: add its name to the role's `tools` list to enable it.
 
 Tools from [MCP servers](mcp.md) are added on top as `mcp__<server>__<tool>`.
 
@@ -37,7 +37,7 @@ Powered by the [code index](code-indexing.md).
 |---|---|
 | `WebSearch` | DuckDuckGo search, no API key. 5 results by default, up to 20, optional region |
 | `WebFetch` | Fetch a URL as readable text. HTML is stripped, JSON, XML and plain text are returned as is. Output is capped at `max_chars` (default 20,000). Binary content is rejected |
-| `ReadImage` | *Opt-in.* Load an image (PNG, JPG, GIF, BMP, WEBP, SVG, TIFF, ICO, HEIC, HEIF) as vision input. Needs a vision-capable model |
+| `ReadImage` | Load an image (PNG, JPG, GIF, BMP, WEBP, SVG, TIFF, ICO, HEIC, HEIF) as vision input. Formats outside PNG/JPEG/WEBP/GIF are converted to PNG first, and the image is sent inline as base64 in the shape the active provider expects. Needs a vision-capable model: providers without one (DeepSeek, GPT4All) report that instead of sending the image |
 
 ## Agent and communication
 

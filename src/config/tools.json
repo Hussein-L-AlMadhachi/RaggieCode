@@ -348,7 +348,7 @@
         "indexing": false,
         "function": {
             "name": "ReadImage",
-            "description": "Read and encode an image file for vision analysis. Returns base64-encoded image data with MIME type. Supports PNG, JPG, JPEG, GIF, BMP, WEBP, SVG, TIFF, ICO, HEIC, HEIF. Use this to analyze screenshots, diagrams, or any visual content with the vision-capable model.",
+            "description": "Read an image file and attach it to the conversation for vision analysis. Supports PNG, JPG, JPEG, GIF, BMP, WEBP, SVG, TIFF, ICO, HEIC, HEIF; formats a vision API does not accept are converted to PNG automatically. Use this to analyze screenshots, diagrams or any visual content. Requires a vision-capable model.",
             "parameters": {
                 "type": "object",
                 "required": ["file_path"],

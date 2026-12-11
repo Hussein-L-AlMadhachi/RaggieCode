@@ -17,5 +17,7 @@ export default defineConfig({
   test: {
     include: ['tests/**/*.test.ts'],
     environment: 'jsdom',
+    // Stubs the Web Audio API (missing from jsdom) before any module loads.
+    setupFiles: ['tests/setup.ts'],
   },
 })

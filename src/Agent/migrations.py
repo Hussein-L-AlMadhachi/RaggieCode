@@ -406,6 +406,73 @@ def migrate_v13(configs):
     return configs
 
 
+def migrate_v14(configs):
+    """v13 -> v14: refresh the bundled coder_system_prompt.md.
+
+    The system prompt gained the default tech stack section and the clean
+    code structure rule. Existing users keep a stale copy in their config
+    dir, so this migration copies the new default over it.
+
+    Idempotent: copying the same file twice is harmless, and the migration
+    is a no-op when the default prompt or the user config dir is missing.
+    """
+    from Agent.config import USER_CONFIG_DIR
+
+    default_prompt = _DEFAULT_CONFIG_DIR / "coder_system_prompt.md"
+    if default_prompt.exists() and USER_CONFIG_DIR.exists():
+        try:
+            shutil.copy2(default_prompt, USER_CONFIG_DIR / "coder_system_prompt.md")
+        except OSError:
+            pass
+    return configs
+
+
+def migrate_v15(configs):
+    """v14 -> v15: enable the ReadImage tool for every role.
+
+    ReadImage has always shipped in tools.json but no role listed it, so the
+    model never saw it. Vision support now works for every provider (the
+    image is sent in the provider's own shape), so it joins the default tool
+    set: every role with a tools list gets it appended. Roles whose provider
+    has no vision model keep working   ReadImage reports the unsupported
+    provider back instead of sending a request that would fail.
+    """
+    roles = configs.get("roles.json")
+    if roles and isinstance(roles, dict):
+        for role in roles.values():
+            if not isinstance(role, dict):
+                continue
+            tools = role.get("tools")
+            if isinstance(tools, list) and "ReadImage" not in tools:
+                tools.append("ReadImage")
+    return configs
+
+
+def migrate_v16(configs):
+    """v15 -> v16: install or refresh native-agent overlay system prompts.
+
+    The claude-code and antigravity providers use dedicated overlay prompts
+    (src/config/claude_code_system_prompt.md and antigravity_system_prompt.md)
+    appended to each harness's preset prompt. This migration copies the
+    bundled overlay prompts into the user's config dir so existing installs
+    get them automatically.
+
+    Idempotent: copying the same file twice is harmless, and the migration
+    is a no-op when a default prompt or the user config dir is missing.
+    """
+    from Agent.config import USER_CONFIG_DIR
+
+    if USER_CONFIG_DIR.exists():
+        for filename in ("claude_code_system_prompt.md", "antigravity_system_prompt.md"):
+            default_prompt = _DEFAULT_CONFIG_DIR / filename
+            if default_prompt.exists():
+                try:
+                    shutil.copy2(default_prompt, USER_CONFIG_DIR / filename)
+                except OSError:
+                    pass
+    return configs
+
+
 MIGRATIONS = {
     2: migrate_v2,
     3: migrate_v3,
@@ -419,6 +486,9 @@ MIGRATIONS = {
     11: migrate_v11,
     12: migrate_v12,
     13: migrate_v13,
+    14: migrate_v14,
+    15: migrate_v15,
+    16: migrate_v16,
 }
 
 # Latest schema version. Derived from the registry so it stays in sync.

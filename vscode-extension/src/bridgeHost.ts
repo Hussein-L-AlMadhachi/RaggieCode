@@ -8,6 +8,11 @@
  *   - 'raggie-stream-frame'  {id, frame}
  *   - 'raggie-stream-end'    {id, ok, status}
  * A 'raggie-cancel-stream' message aborts a running stream request.
+ *
+ * A 'raggie-copy' message {id, text} writes text to the OS clipboard and
+ * replies with 'raggie-copy-result' {id, ok}. The webview cannot reach the
+ * clipboard itself (sandboxed iframe), so copy shortcuts and copy buttons
+ * funnel through here.
  */
 
 import { extractSseFrames } from "./sse";
@@ -21,18 +26,51 @@ export interface BridgeHostDeps {
   readonly getState: () => string;
   /** Deliver a reply message into the webview. */
   readonly postToUi: (message: unknown) => void;
+  /** Write text to the OS clipboard on behalf of the webview. */
+  readonly writeClipboard: (text: string) => PromiseLike<void>;
 }
 
 interface BridgeMessage {
   type?: unknown;
   id?: unknown;
   body?: unknown;
+  text?: unknown;
 }
 
 /** Validated request fields extracted from a bridge message. */
 interface RequestArgs {
   id: number;
   body: string;
+}
+
+/** Validated copy request extracted from a bridge message. */
+interface CopyArgs {
+  id: number;
+  text: string;
+}
+
+function asCopyArgs(msg: BridgeMessage): CopyArgs | undefined {
+  if (typeof msg.id !== "number" || typeof msg.text !== "string") {
+    return undefined;
+  }
+  return { id: msg.id, text: msg.text };
+}
+
+async function forwardCopy(
+  msg: BridgeMessage,
+  deps: BridgeHostDeps
+): Promise<void> {
+  const args = asCopyArgs(msg);
+  if (!args) {
+    return;
+  }
+  let ok = true;
+  try {
+    await deps.writeClipboard(args.text);
+  } catch {
+    ok = false;
+  }
+  deps.postToUi({ type: "raggie-copy-result", id: args.id, ok });
 }
 
 export function createBridgeHost(
@@ -54,6 +92,9 @@ export function createBridgeHost(
         break;
       case "raggie-cancel-stream":
         cancelStream(msg, streams);
+        break;
+      case "raggie-copy":
+        void forwardCopy(msg, deps);
         break;
       case "raggie-get-server-state":
         deps.postToUi({ type: "raggie-server-state", state: deps.getState() });

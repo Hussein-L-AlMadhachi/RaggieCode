@@ -99,6 +99,8 @@ Subagents are ordinary `Agent` instances bound to a child session. `is_subagent`
 
 A handler is `handle(arguments, toolcall_id, ...)` returning a tool message dict. `ToolRegistry` inspects the signature and injects optional parameters by name: `agent_role`, `parent_session_id` or `session_id`, `code_indexer`, `cancel_check`. Extra keys on the returned dict (`exit_code`, `subagent_session_id`, `image_data`) are internal and never sent to the API.
 
+`image_data` (`{"mime_type", "base64_data"}`) is how a tool hands an image to the model. `_execute_tool_call` answers the tool call with the normal text tool message first, then appends a separate user message whose content is `[text block, image_url block]`, built by `providers.build_image_content` in the shape the resolved provider expects. A tool response itself may only carry text, so the image can never ride on the tool message.
+
 To add a tool: write the handler in `src/Tools/`, register it in `src/Tools/__init__.py`, add its schema to `src/config/tools.json`, and add its name to a role's `tools` list. Existing users have their own copies of the config files, so shipping a schema change to them needs a config migration in `src/Agent/migrations.py`.
 
 ### Command handlers

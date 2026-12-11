@@ -43,23 +43,23 @@
             <div class="task">
               <div class="line-1">
                 <span class="index">{i + 1}.</span>
-                <span class="goal">{task.goal}</span>
+                <span class="goal" dir="auto">{task.goal}</span>
                 <span class="st {statusClass(task.status)}">{statusLabel(task.status)}</span>
               </div>
               {#if task.requirements}
-                <div class="detail"><span class="meta-label">req:</span>{task.requirements}</div>
+                <div class="detail">
+                  <span class="meta-label">requirements:</span>
+                  <span class="detail-value" dir="auto">{task.requirements}</span>
+                </div>
               {/if}
               {#if task.notes}
-                <div class="detail"><span class="meta-label">notes:</span>{task.notes}</div>
+                <div class="detail">
+                  <span class="meta-label">notes:</span>
+                  <span class="detail-value" dir="auto">{task.notes}</span>
+                </div>
               {/if}
             </div>
           {/each}
-          {#if chatStore.todo.status === 'pending'}
-            <div class="todo-actions">
-              <button class="todo-approve" onclick={() => chatStore.respondTodo('approve')}>approve plan</button>
-              <button class="todo-reject" onclick={() => chatStore.respondTodo('reject')}>reject</button>
-            </div>
-          {/if}
         {/if}
       </div>
     </div>
@@ -209,40 +209,13 @@
   }
 
   .meta-label {
+    display: block;
     color: var(--fg-subtle);
-    margin-right: var(--sp-2);
+    margin-bottom: var(--sp-1);
   }
 
-  .todo-actions {
-    display: flex;
-    gap: var(--sp-3);
-    padding-top: var(--sp-5);
-  }
-
-  .todo-actions button {
-    height: var(--control-sm);
-    padding: 0 var(--sp-5);
-    font-size: var(--fs-md);
-    border: var(--border-w) solid var(--border);
-    cursor: pointer;
-  }
-
-  .todo-approve {
-    background: var(--primary-bg);
-    color: var(--primary-fg);
-  }
-
-  .todo-approve:hover {
-    background: var(--primary-bg-hover);
-  }
-
-  .todo-reject {
-    background: var(--bg);
-    color: var(--danger-fg);
-    border-color: var(--danger-fg);
-  }
-
-  .todo-reject:hover {
-    background: var(--bg-hover-alt);
+  .detail-value {
+    display: block;
+    word-break: break-word;
   }
 </style>

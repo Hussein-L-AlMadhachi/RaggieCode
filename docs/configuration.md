@@ -54,6 +54,7 @@ Each role is a model plus the tools and prompt it runs with. The default file de
   "code": {
     "tools": ["WholeFileContentDump", "Shell", "WriteFile", "..."],
     "model": "deepseek-v4-flash",
+    "subagent_model": "",
     "provider": "deepseek",
     "base_url": "https://api.deepseek.com",
     "system_prompt_file": "coder_system_prompt.md",
@@ -68,6 +69,7 @@ Each role is a model plus the tools and prompt it runs with. The default file de
 | Field | Description |
 |---|---|
 | `model` | Model name sent to the API. Change in chat with `/model` |
+| `subagent_model` | Model the role's [subagents](planning-and-subagents.md) run on, on the same provider. Empty means the same as `model` (`claude-sonnet-5-5` for [`claude-code`](claude-code.md#main-agent-and-subagents)) |
 | `provider` | Required. One of the [known providers](#providers). Drives provider-specific request behavior. Inferred from `base_url` when empty and recognizable |
 | `base_url` | API endpoint. Optional: falls back to the provider's default URL |
 | `tools` | Tool names this role may use. Names must exist in `tools.json`. See [Tools](tools.md) |
@@ -96,10 +98,16 @@ To add a role, add another top-level entry and run it with `raggie <role-name> .
 | `opencode-zen` | `https://opencode.ai/zen/v1` | none, minimal, low, medium, high, xhigh, max |
 | `litellm` | `http://localhost:4000/v1` | none, minimal, low, medium, high, xhigh, max |
 | `ollama`, `lm-studio`, `llama-cpp`, `vllm`, `text-generation-webui`, `jan`, `gpt4all` | localhost, see [Local models](local-models.md) | not supported |
+| `codex` | `codex://local`, see [OpenAI Codex](codex.md) | minimal, low, medium, high, xhigh |
+| `claude-code` | none (no API key), see [Claude Code](claude-code.md) | low, medium, high, xhigh, max |
 
 The provider setting handles the differences between "OpenAI-compatible" APIs for you: whether reasoning content must be sent back on later turns, how thinking is switched on, which parameters are rejected, and session headers used for prompt caching.
 
 Any other OpenAI-compatible endpoint works if you point one of these providers at it with a custom `base_url`. `litellm` and `openai` are the usual choices.
+
+#### `claude-code`
+
+Runs each turn through your signed-in Claude Code CLI on your Claude Pro or Max subscription, with no API key. Setup, tools, permissions and limits are covered in [Claude Code](claude-code.md).
 
 ## `tools.json`
 

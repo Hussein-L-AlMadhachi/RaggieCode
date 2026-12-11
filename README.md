@@ -1,6 +1,6 @@
 # Raggie Code
 
-> *Raggie Code v1.0.2*
+> *Raggie Code v1.1.0*
 
 <p style="padding:30px 50px;">
   <img src="Raggie.png" alt="Raggie" width="312">
@@ -14,6 +14,7 @@ Most AI coding assistants dump file contents into a prompt and hope for the best
 - **Plans before it acts**: todo lists you approve, executed one task at a time by isolated subagents.
 - **Survives long tasks**: automatic context handover to a fresh session, and crash recovery that resumes interrupted tool calls.
 - **Safe by design**: every change is snapshotted in a private git repo (`/undo`, `/redo`), shell commands need your approval, ignored files stay off limits.
+- **Runs on your Claude subscription**: point Raggie at your signed-in Claude Code CLI and use your Pro or Max plan, no API key. Claude Code's built-in tools plus Raggie's code index, snapshots and UI. See [Claude Code](docs/claude-code.md).
 - **Works with your stack**: any OpenAI-compatible LLM, local or cloud. Terminal, built-in web UI, VS Code extension, or any ACP editor such as Zed. External tools over MCP.
 - **Runs locally**: the code index, chat history and snapshot repo never leave your machine.
 
@@ -42,7 +43,7 @@ cd RaggieCode
 pip install .
 ```
 
-Requires Python 3.10+ and an API key for an OpenAI-compatible provider (or a local model server).
+Requires Python 3.10+ and one of: an API key for an OpenAI-compatible provider, a local model server, or a Claude Pro or Max subscription through Claude Code (one-click install from the setup page, or `pip install "raggiecode[claude-code]"`; see [Claude Code](docs/claude-code.md)).
 
 ## Quick start
 
@@ -64,7 +65,7 @@ Point at exact lines with `@path/to/file.py:10-25` anywhere in your prompt.
 ```
 $ raggie code .
 
-Raggie Agent (code) v1.0.2 - Interactive Mode
+Raggie Agent (code) v1.1.0 - Interactive Mode
 --------------------------------------------------
 
 Thinking mode: Zen - to change it use /thinkingMode
@@ -95,6 +96,8 @@ Everything lives in [`docs/`](docs/README.md).
 |---|---|
 | [Getting started](docs/getting-started.md) | VS Code extension, command-line install, setup, first session, `@file` references, `/undo` |
 | [Commands](docs/commands.md) | All CLI commands and in-chat slash commands |
+| [Claude Code](docs/claude-code.md) | Run Raggie on your Claude Pro or Max subscription through Claude Code |
+| [OpenAI Codex](docs/codex.md) | Install optional Codex support and sign in with ChatGPT |
 | [Configuration](docs/configuration.md) | Config files, `roles.json`, providers, `AGENTS.md`, ignore files |
 | [Local models](docs/local-models.md) | Ollama, vLLM, LM Studio and other local servers |
 | [Planning and subagents](docs/planning-and-subagents.md) | Thinking modes, todo lists, subagents, handover, crash recovery |

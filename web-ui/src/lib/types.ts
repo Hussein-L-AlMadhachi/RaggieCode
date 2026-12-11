@@ -242,12 +242,129 @@ export interface SetupRole {
   contextWindow: number | string;
   reasoningEffort: string;
   userAgent: string;
+  /** Model the role's subagents run on; blank = provider default / same model. */
+  subagentModel: string;
+}
+
+export interface CodexStatus {
+  version: string;
+  signedIn: boolean;
+  models: ProviderModel[];
+  message: string;
+  restartNeeded: boolean;
+}
+
+export interface CodexLoginStatus {
+  state: 'idle' | 'starting' | 'pending' | 'signedIn' | 'failed';
+  url: string;
+  code: string;
+  message: string;
+}
+
+/** The Claude Code CLI the claude-code provider would run. */
+export interface ClaudeCodeCli {
+  installed: boolean;
+  /** "system": the user's own `claude`; "bundled": the copy in the SDK. */
+  source: 'system' | 'bundled' | '';
+  /** null when the CLI could not report it (older CLI); the turn will try. */
+  loggedIn: boolean | null;
+  authMethod: string;
+  cliPath: string;
+  message: string;
+}
+
+/** Result of setup/claude_code_status. */
+export interface ClaudeCodeStatus {
+  sdk: {
+    installed: boolean;
+    version: string;
+    /** Newest compatible version on PyPI; "" when PyPI was unreachable. */
+    latest: string;
+    updateAvailable: boolean;
+    checkedForUpdates: boolean;
+    downloadSize: string;
+  };
+  cli: ClaudeCodeCli;
+  /** An update replaced an SDK this server already loaded. */
+  restartNeeded: boolean;
+  /** Empty when Claude Code is ready to use. */
+  message: string;
+}
+
+/** Result of setup/claude_code_install. */
+export interface ClaudeCodeInstallResult {
+  ok: boolean;
+  version: string;
+  previousVersion: string;
+  restartNeeded: boolean;
+  message: string;
+  /** Tail of pip's output, shown when the install fails. */
+  output: string;
 }
 
 export interface SetupProvider {
   name: string;
   baseUrl: string;
   reasoningEffortValues: string[];
+  /** False for providers that sign in on their own (claude-code). */
+  requiresApiKey?: boolean;
+  /** Known models, offered as a selector. Empty: the model is typed in. */
+  models?: ProviderModel[];
+  /** Model used when a role's model is blank ("" = none). */
+  defaultModel?: string;
+  /** Model subagents use when a role's subagent model is blank. */
+  defaultSubagentModel?: string;
+}
+
+export interface ProviderModel {
+  /** Model id sent to the provider, e.g. "claude-opus-5-5". */
+  id: string;
+  /** Human name, e.g. "Opus 5.5". */
+  label: string;
+  /** One-line summary from Claude Code, e.g. "Fastest for quick answers". */
+  description?: string;
+  /** An older model Claude Code lists under "more models". */
+  more?: boolean;
+}
+
+/** Claude Code sign-in started from the setup page (setup/claude_code_login*). */
+export interface ClaudeLoginStatus {
+  /** idle | waiting | succeeded | failed | cancelled */
+  state: string;
+  /** claude.ai sign-in link the CLI printed ("" until it does). */
+  url: string;
+  message: string;
+  /** Last lines the CLI printed, for troubleshooting. */
+  output: string;
+}
+
+/** setup/claude_code_models: the models the user's Claude plan offers. */
+export interface ClaudeModelList {
+  models: ProviderModel[];
+  /** "claude-code" for the live list, "builtin" for the fallback. */
+  source: string;
+  /** Why the fallback is shown ("" otherwise). */
+  message: string;
+}
+
+/** Result of setup/antigravity_status. */
+export interface AntigravityStatus {
+  cli: {
+    installed: boolean;
+    version: string;
+    loggedIn: boolean | null;
+    cliPath: string;
+    message: string;
+  };
+  message: string;
+}
+
+/** setup/antigravity_models: models available to the user's Antigravity account. */
+export interface AntigravityModelList {
+  models: ProviderModel[];
+  /** "antigravity" for the live list, "builtin" for the fallback. */
+  source: string;
+  message: string;
 }
 
 /** A single validation problem found in a config file. */

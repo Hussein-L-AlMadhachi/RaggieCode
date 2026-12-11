@@ -184,6 +184,26 @@ def _command_parts(command_node):
     return name, args
 
 
+def _cd_read_only(args):
+    """True when `cd` only moves into an existing directory inside the cwd.
+
+    A subdirectory move is as harmless as any observation command: everything
+    the agent is allowed to touch stays reachable. Everything else fails
+    closed and prompts: no-arg `cd` (HOME), `cd -` (OLDPWD), flags such as
+    -P/-L, globs/expansions, missing directories, and any target resolving
+    outside the project (including `..`).
+    """
+    if len(args) != 1:
+        return False
+    target = args[0]
+    if not target or target.startswith("-"):
+        return False
+    if any(ch in target for ch in "$`~*?[{"):
+        return False
+    resolved = os.path.abspath(os.path.join(os.getcwd(), target))
+    return os.path.isdir(resolved) and is_within_cwd(resolved)
+
+
 def _observation_command_ok(name, args):
     if name in _OBSERVATION_COMMANDS:
         return True
@@ -191,6 +211,8 @@ def _observation_command_ok(name, args):
         return not any(t in _FIND_MUTATING_OPS for t in args)
     if name == "sed":
         return _sed_read_only(args)
+    if name == "cd":
+        return _cd_read_only(args)
     return False
 
 

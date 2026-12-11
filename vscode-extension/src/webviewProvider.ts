@@ -42,6 +42,7 @@ export class RaggieChatViewProvider implements vscode.WebviewViewProvider {
         waitForPort: () => this.serverManager.waitUntilReady(),
         getState: () => this.serverManager.current,
         postToUi: (message) => this.postToUi(message),
+        writeClipboard: (text) => vscode.env.clipboard.writeText(text),
       })
     );
 

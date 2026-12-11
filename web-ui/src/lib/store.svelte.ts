@@ -1,9 +1,16 @@
 import { friendlyError, notify, promptSse, resumeSse, rpc } from './api';
 import { toast } from './toast.svelte';
 import { buildPrompt, replyLabel } from './reply';
+import { playAttentionClink, playClink } from './audio';
 import type {
   AgentMessage,
+  AntigravityModelList,
+  AntigravityStatus,
   ChatListItem,
+  ClaudeCodeInstallResult,
+  ClaudeCodeStatus,
+  CodexLoginStatus,
+  CodexStatus,
   CommandInfo,
   ConfigError,
   Frame,
@@ -16,6 +23,9 @@ import type {
   Reply,
   SessionUpdate,
   SetupRole,
+  ProviderModel,
+  ClaudeModelList,
+  ClaudeLoginStatus,
   SetupStatus,
   SubagentMessage,
   SubagentUpdate,
@@ -25,6 +35,73 @@ import type {
   ToolStatus,
   UserMessage,
 } from './types';
+
+export async function setupCodexStatus(): Promise<CodexStatus> {
+  return rpc('setup/codex_status', {});
+}
+
+export async function setupCodexInstall(): Promise<{ ok: boolean; message: string; output: string }> {
+  return rpc('setup/codex_install', {});
+}
+
+export async function setupCodexLogin(action: 'login' | 'login_status' | 'login_cancel'): Promise<CodexLoginStatus> {
+  return rpc(`setup/codex_${action}`, {});
+}
+
+/** Claude Code support: SDK version, update check, CLI sign-in state. */
+export async function setupClaudeCodeStatus(): Promise<ClaudeCodeStatus> {
+  return (await rpc('setup/claude_code_status', {})) as ClaudeCodeStatus;
+}
+
+/** Install or update Claude Code support (pip, can take minutes). */
+export async function setupClaudeCodeLogin(): Promise<ClaudeLoginStatus> {
+  return (await rpc('setup/claude_code_login', {})) as ClaudeLoginStatus;
+}
+
+export async function setupClaudeCodeLoginStatus(): Promise<ClaudeLoginStatus> {
+  return (await rpc('setup/claude_code_login_status', {})) as ClaudeLoginStatus;
+}
+
+export async function setupClaudeCodeLoginCode(code: string): Promise<ClaudeLoginStatus> {
+  return (await rpc('setup/claude_code_login_code', { code })) as ClaudeLoginStatus;
+}
+
+export async function setupClaudeCodeLoginCancel(): Promise<ClaudeLoginStatus> {
+  return (await rpc('setup/claude_code_login_cancel', {})) as ClaudeLoginStatus;
+}
+
+export async function setupClaudeCodeModels(): Promise<ClaudeModelList> {
+  return (await rpc('setup/claude_code_models', {})) as ClaudeModelList;
+}
+
+export async function setupClaudeCodeInstall(): Promise<ClaudeCodeInstallResult> {
+  return (await rpc('setup/claude_code_install', {})) as ClaudeCodeInstallResult;
+}
+
+/** Antigravity CLI status, sign-in, and live model list. */
+export async function setupAntigravityStatus(): Promise<AntigravityStatus> {
+  return (await rpc('setup/antigravity_status', {})) as AntigravityStatus;
+}
+
+export async function setupAntigravityLogin(): Promise<ClaudeLoginStatus> {
+  return (await rpc('setup/antigravity_login', {})) as ClaudeLoginStatus;
+}
+
+export async function setupAntigravityLoginStatus(): Promise<ClaudeLoginStatus> {
+  return (await rpc('setup/antigravity_login_status', {})) as ClaudeLoginStatus;
+}
+
+export async function setupAntigravityLoginCode(code: string): Promise<ClaudeLoginStatus> {
+  return (await rpc('setup/antigravity_login_code', { code })) as ClaudeLoginStatus;
+}
+
+export async function setupAntigravityLoginCancel(): Promise<ClaudeLoginStatus> {
+  return (await rpc('setup/antigravity_login_cancel', {})) as ClaudeLoginStatus;
+}
+
+export async function setupAntigravityModels(): Promise<AntigravityModelList> {
+  return (await rpc('setup/antigravity_models', {})) as AntigravityModelList;
+}
 
 /** Setup actions: add/remove/update keys, edit roles (mirrors `raggie setup`). */
 export async function setupAddKey(provider: string, baseUrl: string, apiKey: string) {
@@ -47,6 +124,7 @@ export async function setupUpdateRole(
   contextWindow: string,
   reasoningEffort: string,
   userAgent: string,
+  subagentModel: string,
 ) {
   return rpc('setup/update_role', {
     role,
@@ -56,6 +134,7 @@ export async function setupUpdateRole(
     contextWindow: contextWindow === '' ? null : contextWindow,
     reasoningEffort,
     userAgent,
+    subagentModel,
   });
 }
 
@@ -179,6 +258,17 @@ class ChatStore {
   /** Set to ask MessageList to jump to the newest content (e.g. after
    *  approving a permission prompt or answering a question). */
   scrollToBottomPending = $state(false);
+  /** Models the user's Claude plan offers (claude-code), fetched from
+   *  Claude Code on demand; null until loaded. */
+  claudeModels = $state<ProviderModel[] | null>(null);
+  claudeModelsMessage = $state('');
+  claudeModelsLoading = $state(false);
+  /** Live models from Antigravity (`agy acp`), loaded on demand. */
+  codexModels = $state<ProviderModel[]>([]);
+
+  antigravityModels = $state<ProviderModel[] | null>(null);
+  antigravityModelsMessage = $state('');
+  antigravityModelsLoading = $state(false);
   /** True until we know the app is configured (keys + roles). */
   setupChecked = $state(false);
   setupComplete = $state(true);
@@ -318,6 +408,54 @@ class ChatStore {
     return values.length > 0 ? values : ['auto'];
   }
 
+  /** Known models for a provider ([] = typed in). For claude-code this is
+   *  the live list from Claude Code once loaded, else the built-in one. */
+  modelsFor(providerName: string | undefined): ProviderModel[] {
+    if (providerName === 'claude-code' && this.claudeModels?.length) return this.claudeModels;
+    if (providerName === 'codex' && this.codexModels.length) return this.codexModels;
+    if (providerName === 'antigravity' && this.antigravityModels?.length) return this.antigravityModels;
+    const provider = (this.setupData?.providers ?? []).find((p) => p.name === providerName);
+    return provider?.models ?? [];
+  }
+
+  /** Known models for the active role's provider ([] = typed in). */
+  get modelOptions(): ProviderModel[] {
+    return this.modelsFor(this.activeRole?.provider);
+  }
+
+  /** Ask Claude Code which models the user's plan offers. The backend
+   *  caches the answer, so calling this again is cheap. */
+  async loadClaudeModels() {
+    if (this.claudeModelsLoading) return;
+    this.claudeModelsLoading = true;
+    try {
+      const result = await setupClaudeCodeModels();
+      if (result.source === 'claude-code' && result.models.length) this.claudeModels = result.models;
+      this.claudeModelsMessage = result.message;
+    } catch {
+      this.claudeModelsMessage = "Couldn't get the model list from Claude Code.";
+    } finally {
+      this.claudeModelsLoading = false;
+    }
+  }
+
+  /** Ask Antigravity (`agy acp`) which models this account offers. */
+  async loadAntigravityModels() {
+    if (this.antigravityModelsLoading) return;
+    this.antigravityModelsLoading = true;
+    try {
+      const result = await setupAntigravityModels();
+      if (result.source === 'antigravity' && result.models.length) {
+        this.antigravityModels = result.models;
+      }
+      this.antigravityModelsMessage = result.message;
+    } catch {
+      this.antigravityModelsMessage = "Couldn't get the model list from Antigravity.";
+    } finally {
+      this.antigravityModelsLoading = false;
+    }
+  }
+
   get canSend(): boolean {
     return !this.busy && !this.cancelling && this.pending === null && this.draft.trim().length > 0;
   }
@@ -412,6 +550,38 @@ class ChatStore {
       } else {
         await this.loadChats();
       }
+    }
+  }
+
+  /**
+   * Delete a user message and everything after it in the current chat.
+   * This only removes transcript entries; it does not revert any code
+   * (use /undo for that). Returns true only when the backend confirmed
+   * the truncation. Never throws: callers get a boolean instead.
+   */
+  async removeUserMessage(m: UserMessage): Promise<boolean> {
+    const sessionId = this.currentSessionId;
+    if (!sessionId || this.busy || this.cancelling) return false;
+    if (m.mid === undefined) return false;
+    this.error = '';
+    try {
+      const result = await rpc('chats/truncate', { sessionId, messageId: m.mid });
+      const removed = result?.deleted ?? 1;
+      // The truncation cancels any interrupted work the banner was offering.
+      this.dangling = null;
+      this.interrupted = false;
+      await this.loadHistory(sessionId);
+      void this.loadChats();
+      await this.loadTodo();
+      toast(`Removed ${removed} message(s)`);
+      return true;
+    } catch (err) {
+      if (this.isStaleSession(err)) {
+        await this.recoverSession();
+        return false;
+      }
+      this.failRpc(err);
+      return false;
     }
   }
 
@@ -794,6 +964,8 @@ class ChatStore {
       this.status = null;
       this.pending = null;
       this.subagentStack = [];
+      // The turn is over: a single clink, unlike the three-clink prompt signal.
+      playClink();
       this.loadChats();
       await this.loadTodo();
       // Refresh the interrupted-work banner: a cancelled or errored turn
@@ -862,20 +1034,6 @@ class ChatStore {
     }
   }
 
-  /** Approve or reject the active pending todo plan from the todo modal. */
-  async respondTodo(outcome: 'approve' | 'reject') {
-    const sessionId = this.currentSessionId;
-    if (!sessionId) return;
-    try {
-      await rpc('todo/respond', { sessionId, outcome });
-      toast(outcome === 'approve' ? 'Plan approved' : 'Plan rejected', 'success');
-    } catch (err) {
-      this.failRpc(err);
-    } finally {
-      await this.loadTodo();
-    }
-  }
-
   // -- SSE frame handling -------------------------------------------------
 
   private handleFrame(frame: Frame) {
@@ -909,6 +1067,7 @@ class ChatStore {
         detail: frame.params.detail ?? '',
         options,
       };
+      playAttentionClink();
     } else if (frame.method === 'session/request_ask') {
       this.pending = {
         kind: 'ask',
@@ -917,6 +1076,7 @@ class ChatStore {
         options: Array.isArray(frame.params.options) ? frame.params.options : undefined,
         allowMultiple: !!frame.params.allowMultiple,
       };
+      playAttentionClink();
     } else if (frame.method === 'session/health_stats') {
       const normalized = normalizeHealth(frame.params.stats);
       if (normalized) {
@@ -932,6 +1092,20 @@ class ChatStore {
       const text = frame.params.text;
       if (text) {
         this.messages.push({ id: msgId(), kind: 'user', text, handover: true });
+      }
+    } else if (frame.method === 'session/user_message') {
+      // The prompt bubble is rendered locally before the backend stores it.
+      // Adopt the stored row id on the newest such bubble so it can be
+      // addressed later (for example by the remove-message action).
+      const messageId = frame.params.messageId;
+      if (typeof messageId === 'number') {
+        for (let i = this.messages.length - 1; i >= 0; i--) {
+          const m = this.messages[i];
+          if (m.kind === 'user' && !m.handover && m.mid === undefined) {
+            m.mid = messageId;
+            break;
+          }
+        }
       }
     } else if (frame.method === 'session/subagent_update') {
       this.handleSubagentUpdate(frame.params as unknown as SubagentUpdate);

@@ -23,14 +23,16 @@ export interface Identity {
   raggie: boolean;
   cwd?: string;
   port?: number;
-  /** Installed raggiecode version reported by the server (e.g. "1.0.2"). */
+  /** OS process id, used to replace an out-of-date server we reused. */
+  pid?: number;
+  /** Installed raggiecode version reported by the server (e.g. "1.1.0"). */
   version?: string;
   /** True when any HTTP process (raggie or not) answered on the port. */
   answered?: boolean;
 }
 
-/** The raggiecode version this extension expects the backend to run. */
-export const EXPECTED_BACKEND_VERSION = "1.0.2";
+/** Minimum raggiecode version this extension requires the backend to run. */
+export const EXPECTED_BACKEND_VERSION = "1.1.0";
 
 /**
  * True when an installed version is strictly older than the expected version.
@@ -72,6 +74,7 @@ export function parseIdentity(body: string): Identity {
       service?: unknown;
       cwd?: unknown;
       port?: unknown;
+      pid?: unknown;
       version?: unknown;
     };
     if (payload.service !== "raggie-acp") {
@@ -81,6 +84,7 @@ export function parseIdentity(body: string): Identity {
       raggie: true,
       cwd: typeof payload.cwd === "string" ? payload.cwd : undefined,
       port: typeof payload.port === "number" ? payload.port : undefined,
+      pid: typeof payload.pid === "number" ? payload.pid : undefined,
       version:
         typeof payload.version === "string" ? payload.version : undefined,
       answered: true,
@@ -167,6 +171,16 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** True while the OS reports a process with `pid` still exists. */
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Owns the lifecycle of the `raggie` CLI server process for the workspace.
  * Emits state transitions and (once per incident) an error message built from
@@ -177,6 +191,8 @@ export class RaggieServerManager {
   private child: ChildProcess | null = null;
   /** True when the running server was already up before start() (not ours). */
   private external = false;
+  /** pid of an external server we reused, so it can be replaced on upgrade. */
+  private externalPid?: number;
   /** Actual port the running server answers on; undefined until bound. */
   private boundPort?: number;
   /** Incremented on start/stop so stale async loops become no-ops. */
@@ -286,6 +302,7 @@ export class RaggieServerManager {
       isSamePath(identity.cwd, expectedCwd)
     ) {
       this.external = true;
+      this.externalPid = identity.pid;
       this.boundPort = identity.port ?? configuredPort;
       this.checkBackendVersion(identity);
       this.setState("running");
@@ -351,6 +368,7 @@ export class RaggieServerManager {
     });
     this.child = child;
     this.external = false;
+    this.externalPid = undefined;
     this.setState("starting");
 
     // Capture the bound port the child announces on stdout so the readiness
@@ -424,6 +442,7 @@ export class RaggieServerManager {
         // that so stop() does not kill it.
         if (child.exitCode !== null || child.signalCode !== null) {
           this.external = true;
+          this.externalPid = readyIdentity.pid;
           this.child = null;
         }
         this.boundPort = readyIdentity.port ?? readyPort;
@@ -452,31 +471,42 @@ export class RaggieServerManager {
     }
   }
 
-  async stop(): Promise<void> {
+  async stop(force = false): Promise<void> {
     this.generation++;
     const child = this.child;
     const wasExternal = this.external;
+    const externalPid = this.externalPid;
     this.child = null;
     this.external = false;
+    this.externalPid = undefined;
     this.boundPort = undefined;
     this.errorSurfaced = false;
 
-    if (!child || wasExternal || child.exitCode !== null) {
-      if (wasExternal && child) {
-        this.appendLog("[raggie] leaving external server running");
-      }
+    if (child && !wasExternal && child.exitCode === null) {
+      this.appendLog("[raggie] stopping server");
+      // Stopped first so the exit handler does not fire an error for this kill.
       this.setState("stopped");
+      await this.killChild(child);
       return;
     }
 
-    this.appendLog("[raggie] stopping server");
-    // Stopped first so the exit handler does not fire an error for this kill.
+    if (wasExternal) {
+      if (force && externalPid !== undefined) {
+        this.appendLog(
+          `[raggie] stopping external server (pid ${externalPid}) for upgrade`
+        );
+        this.setState("stopped");
+        await this.killPid(externalPid);
+        return;
+      }
+      this.appendLog("[raggie] leaving external server running");
+    }
+
     this.setState("stopped");
-    await this.killChild(child);
   }
 
-  async restart(): Promise<void> {
-    await this.stop();
+  async restart(force = false): Promise<void> {
+    await this.stop(force);
     await this.start();
   }
 
@@ -494,6 +524,7 @@ export class RaggieServerManager {
       void this.killChild(child);
     }
     this.external = false;
+    this.externalPid = undefined;
     this.boundPort = undefined;
     this.stateEmitter.dispose();
     this.errorEmitter.dispose();
@@ -584,6 +615,32 @@ export class RaggieServerManager {
     }
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGKILL");
+    }
+  }
+
+  /** SIGTERM/SIGKILL an external server we reused, by pid (upgrade path). */
+  private async killPid(pid: number): Promise<void> {
+    if (process.platform === "win32") {
+      spawn("taskkill", ["/pid", String(pid), "/T", "/F"]);
+      return;
+    }
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      return; // already gone
+    }
+    // Iterative grace-period wait, no recursion.
+    const deadline = Date.now() + KILL_GRACE_MS;
+    while (Date.now() < deadline) {
+      if (!isPidAlive(pid)) {
+        return;
+      }
+      await sleep(100);
+    }
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // already gone
     }
   }
 }

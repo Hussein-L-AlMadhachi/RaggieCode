@@ -18,7 +18,10 @@ from .providers import (
     filter_messages_for_provider,
     build_completion_kwargs,
     build_session_headers,
+    build_image_content,
     strip_forbidden_params,
+    requires_api_key,
+    native_agent,
 )
 from .tools import ToolRegistry
 
@@ -28,7 +31,7 @@ from .tools import ToolRegistry
 # margin for the chars/3 tool-result token estimate.
 HANDOVER_THRESHOLD = 90000
 from .command import CommandRegistry
-from .chat_history_db import init_db, get_or_create_session, load_messages, save_message, update_chat_title, generate_title, get_active_todo_list, get_todo_tasks, create_session, set_redirect_session_id, save_handover, get_old_session_ids, is_subagent_session, get_session_thinking_mode, get_session_info, resolve_session_id, migrate_todo_lists, repair_message_sequence, HANDOVER_PROMPT_PREFIX
+from .chat_history_db import init_db, get_or_create_session, load_messages, save_message, update_chat_title, generate_title, get_active_todo_list, get_todo_tasks, create_session, set_redirect_session_id, save_handover, get_old_session_ids, is_subagent_session, get_session_thinking_mode, get_session_info, resolve_session_id, migrate_todo_lists, repair_message_sequence, content_to_text, HANDOVER_PROMPT_PREFIX
 from .git_manager import GitManager
 from skills import SkillManager
 from indexing.code_index_sdk import CodeIndexSDK
@@ -55,6 +58,37 @@ def _api_tool_schema(entry):
     if "indexing" not in entry:
         return entry
     return {k: v for k, v in entry.items() if k != "indexing"}
+
+
+# Token budget charged for one image content block. Vision APIs downscale an
+# image to a fixed tile budget, so its cost does not grow with the base64
+# payload (which is ~33% larger than the file and thousands of characters).
+_IMAGE_TOKEN_ESTIMATE = 1600
+
+
+def _content_char_estimate(content):
+    """Approximate the text characters of a message content for budgeting.
+
+    Image blocks are charged the fixed token estimate instead of their base64
+    length: counting the payload would make one screenshot look like millions
+    of tokens and trigger a handover on a nearly empty context.
+    """
+    if not isinstance(content, list):
+        return len(str(content))
+    chars = 0
+    for block in content:
+        if not isinstance(block, dict):
+            chars += len(str(block))
+            continue
+        block_type = block.get("type")
+        if block_type in ("text", "input_text"):
+            chars += len(str(block.get("text", "")))
+        elif block_type in ("image_url", "image", "input_image"):
+            # char-equivalent, since callers convert chars to tokens with /3
+            chars += _IMAGE_TOKEN_ESTIMATE * 3
+        else:
+            chars += len(str(block_type))
+    return chars
 
 
 def calculate_function_complexity( branch_score, n_lines ):
@@ -141,7 +175,7 @@ def format_health_stats(funcs, bloated_objects, max_functions=3):
 
 class Agent:
 
-    def __init__(self, role, chat_id: int, session_id=None, debug=None):
+    def __init__(self, role, chat_id: int, session_id=None, debug=None, model=None):
         self.roles = load_roles()
         self.tools = load_tools()
         self.tool_registry = ToolRegistry()
@@ -162,6 +196,10 @@ class Agent:
 
         if role not in self.roles:
             raise ValueError(f"Role '{role}' is not defined in roles.json")
+        # A subagent runs its parent role on the role's subagent model. This
+        # agent has its own copy of the roles, so the parent is unaffected.
+        if model:
+            self.roles[role]["model"] = model
 
         # Provider is mandatory   it drives API behavior. base_url is
         # optional; if blank it is inferred from the provider's default URL.
@@ -185,6 +223,10 @@ class Agent:
         # exact key id, then fall back to bare base_url (legacy format).
         key_id = make_key_id(self.provider, base_url)
         api_key = keys.get(key_id, "") or keys.get(base_url, "")
+        # Providers that log in on their own (the Claude Code CLI) need no key.
+        self.native_agent = native_agent(self.provider)
+        if not api_key and not requires_api_key(self.provider):
+            api_key = "nokey"
         if not api_key:
             raise ValueError(
                 f"No API key found for '{key_id}' in your keys. "
@@ -209,7 +251,8 @@ class Agent:
             "User-Agent": user_agent,
         }
 
-        self.client = OpenAI(
+        # Native agents (claude-code) never call an OpenAI-compatible API.
+        self.client = None if self.native_agent else OpenAI(
             api_key=api_key, base_url=base_url,
             default_headers=default_headers,
         )
@@ -295,9 +338,25 @@ class Agent:
         from Tools.utils import RED, RESET
         role_system_prompt = ""
 
-        # Load system prompt from file if specified, otherwise use direct prompt
-        if "system_prompt_file" in self.roles[role]:
-            prompt_file_name = self.roles[role]["system_prompt_file"]
+        # Load system prompt from file if specified, otherwise use direct prompt.
+        # For native-agent providers (claude-code, antigravity), swap the
+        # default coder prompt for their dedicated overlay (unless the role
+        # points at a custom prompt).
+        role_cfg = self.roles[role]
+        prompt_file_name = role_cfg.get("system_prompt_file")
+        native = getattr(self, "native_agent", "")
+        if native == "claude-code":
+            if role_cfg.get("claude_code_system_prompt_file"):
+                prompt_file_name = role_cfg["claude_code_system_prompt_file"]
+            elif prompt_file_name and os.path.basename(prompt_file_name) == "coder_system_prompt.md":
+                prompt_file_name = "claude_code_system_prompt.md"
+        elif native == "antigravity":
+            if role_cfg.get("antigravity_system_prompt_file"):
+                prompt_file_name = role_cfg["antigravity_system_prompt_file"]
+            elif prompt_file_name and os.path.basename(prompt_file_name) == "coder_system_prompt.md":
+                prompt_file_name = "antigravity_system_prompt.md"
+
+        if prompt_file_name:
             # Resolve relative paths to ~/.config/raggie, absolute paths as-is
             if os.path.isabs(prompt_file_name):
                 prompt_file_path = prompt_file_name
@@ -319,7 +378,7 @@ class Agent:
             except FileNotFoundError:
                 raise ValueError(f"System prompt file not found: {prompt_file_path}")
         else:
-            role_system_prompt = self.roles[role]["system_prompt"]
+            role_system_prompt = role_cfg["system_prompt"]
         
         system_prompt = f"{role_system_prompt}\n\ntoday is {date.today()} current directory is {os.getcwd()} and the host system is \"{str(platform.uname())}\""
         
@@ -372,13 +431,15 @@ class Agent:
             print(f"\n{DIM}--- Session #{old_sid} (handed over, not in context) ---{R}")
             for msg in old_messages:
                 role = msg.get("role", "unknown")
-                content = msg.get("content", "")
+                content = content_to_text(msg.get("content", ""))
                 if role == "system" and not self.debug:
                     continue
                 # The machine-generated handover prompt is internal plumbing.
                 if role == "user" and content.lstrip().startswith(HANDOVER_PROMPT_PREFIX):
                     continue
-                if role == "user" and content:
+                if isinstance(msg.get("content"), list):
+                    print(f"{DIM}Image: {content}{R}")
+                elif role == "user" and content:
                     print(f"{DIM}You: {content}{R}")
                 elif role == "assistant":
                     if content:
@@ -395,13 +456,17 @@ class Agent:
         # Display current session's chat history (these ARE in the context)
         for msg in self.chat_history:
             role = msg.get("role", "unknown")
-            content = msg.get("content", "")
+            content = content_to_text(msg.get("content", ""))
             
             # Skip system messages unless debug mode is enabled
             if role == "system" and not self.debug:
                 continue
             
             if role == "user":
+                if isinstance(msg.get("content"), list):
+                    # Image delivery for a ReadImage call, not a user prompt.
+                    print(f"\n\n{DIM}Image:{R} {content}")
+                    continue
                 print(f"\n\n{G}You:{R}")
                 if content:
                     print(content)
@@ -578,7 +643,10 @@ class Agent:
         if last_msg.get("role") == "tool":
             return True
 
-        # Vision messages (role "user" with tool_call_id) are also tool responses
+        # A legacy vision answer (role "user" carrying a tool_call_id) is a
+        # tool response too. Current versions store the image as a separate
+        # user message after a normal tool response, but histories written by
+        # older versions still need this check.
         if last_msg.get("role") == "user" and last_msg.get("tool_call_id"):
             return True
 
@@ -633,30 +701,38 @@ class Agent:
             # next API call fail; normalize before it enters the history.
             self._normalize_message_content(tool_output)
 
-            if "image_data" in tool_output:
-                image_data = tool_output["image_data"]
-                vision_content = [
-                    {
-                        "type": "text",
-                        "text": tool_output.get("content", "Analyze this image:")
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:{image_data['mime_type']};base64,{image_data['base64_data']}"
-                        }
-                    }
-                ]
-                vision_msg = {
-                    "role": "user",
-                    "content": vision_content,
-                    "tool_call_id": toolcall_id,
-                }
+            # Tools such as ReadImage return the raw image next to the normal
+            # tool message. The image is delivered as a SECOND message: the
+            # API only accepts a tool response (role "tool") as plain text, so
+            # the tool call is answered first and the picture follows as a
+            # user message built in the shape the provider expects.
+            image_data = tool_output.pop("image_data", None)
+            image_content = None
+            if image_data:
+                image_content = build_image_content(
+                    self.provider,
+                    image_data.get("mime_type", "image/png"),
+                    image_data.get("base64_data", ""),
+                    tool_output.get("content", "Analyze this image."),
+                )
+                if image_content is None:
+                    # Never let the model believe it saw something it didn't.
+                    tool_output["content"] = (
+                        f"Error: the image was read but not delivered because "
+                        f"provider '{self.provider}' has no vision-capable model. "
+                        "Ask the user to switch to a role whose provider supports "
+                        "image input (OpenAI, Grok, Qwen, z.ai, Moonshot, or a "
+                        "local vision model)."
+                    )
+
+            self.chat_history.append(tool_output)
+            save_message(self.session_id, tool_output)
+
+            if image_content is not None:
+                vision_msg = {"role": "user", "content": image_content}
                 self.chat_history.append(vision_msg)
                 save_message(self.session_id, vision_msg)
-            else:
-                self.chat_history.append(tool_output)
-                save_message(self.session_id, tool_output)
+
             yield ("tool_result", tool_name, str(tool_output.get("content", "")), False)
         except Exception as err:
             error_msg = self._tool_error(toolcall_id, str(err))
@@ -947,7 +1023,8 @@ class Agent:
             # estimate (handover logic tolerates estimates; it estimates
             # tool results the same way).
             self._total_tokens = sum(
-                len(str(msg.get("content", ""))) for msg in self.chat_history
+                _content_char_estimate(msg.get("content", ""))
+                for msg in self.chat_history
             ) // 4
 
     def _non_stream_handover(self, model):
@@ -994,8 +1071,18 @@ class Agent:
         # Find the last real user message (not the handover prompt we're about to add)
         last_user_prompt = ""
         for msg in reversed(self.chat_history):
-            if msg.get("role") == "user" and msg.get("content"):
-                last_user_prompt = msg["content"]
+            content = msg.get("content")
+            # A vision message is a user-role content-block list (and a legacy
+            # vision answer also carries a tool_call_id); neither is a prompt,
+            # and serializing base64 into the handover prompt would blow up
+            # the context the handover is trying to shrink.
+            if (
+                msg.get("role") == "user"
+                and isinstance(content, str)
+                and content.strip()
+                and not msg.get("tool_call_id")
+            ):
+                last_user_prompt = content
                 break
 
         print(f"{YELLOW}\n[handover] Context window nearly full ({total_tokens}/{context_window} tokens). Initiating handover...{RESET}")
@@ -1133,7 +1220,11 @@ class Agent:
 
             user_msg = {"role": "user", "content": prompt}
             self.chat_history.append(user_msg)
-            save_message(self.session_id, user_msg)
+            user_msg_id = save_message(self.session_id, user_msg)
+            # Streaming consumers (web UI) need the stored row id to address
+            # this exact prompt later (e.g. remove it with everything after).
+            if user_msg_id is not None and not self.is_subagent:
+                yield ("user_message_saved", user_msg_id)
             
             # Update chat title with first user message if this is a new session
             if self.is_new_session and not self.is_subagent:
@@ -1141,6 +1232,21 @@ class Agent:
                 update_chat_title(self.chat_id, title)
                 self.is_new_session = False
             
+        native = getattr(self, "native_agent", "")
+        if native == "claude-code":
+            yield from self._claude_code_turn(prompt)
+            return
+        if native == "codex":
+            from .codex import CodexTurn
+
+            yield from CodexTurn(self, prompt).run()
+            if not self._cancelled():
+                yield from self._finish_turn(prompt)
+            return
+        if native == "antigravity":
+            yield from self._antigravity_turn(prompt)
+            return
+
         model = self.roles[self.agent_role]["model"]
         context_window = self.roles[self.agent_role].get("context_window")
         # Hand over before input gets within the provider's output-token
@@ -1181,30 +1287,7 @@ class Agent:
                         return
                     continue
 
-                # Commit changes after agent's final response (main agent only   subagents skip this)
-                if not self.is_subagent:
-                    try:
-                        # Build commit message: user message + number of tool calls + agent response
-                        user_message = prompt if prompt else "continuation"
-                        tool_call_count = len([msg for msg in self.chat_history if msg.get("role") == "tool"])
-                        commit_message = f"User: {user_message[:100]}... | Tool calls: {tool_call_count} | Agent response"
-
-                        print(f"{BLUE}\ntracking changes...{RESET}")
-                        self.git_manager.add_changed_files()
-                        commit_id = self.git_manager.commit_if_changed(commit_message)
-                        if commit_id is None:
-                            print(f"{BLUE}no changes to track{RESET}")
-                        else:
-                            print(f"{BLUE}type /undo to undo the last code changes{RESET}")
-                    except Exception as commit_err:
-                        # Don't fail the agent if commit fails, just log it
-                        self.console.print(f"[yellow]Warning: Failed to commit changes: {commit_err}[/yellow]")
-
-                # Emit code health stats after final response (main agent only)
-                if not self.is_subagent:
-                    stats = self._build_health_stats()
-                    if stats:
-                        yield ("health_stats", stats)
+                yield from self._finish_turn(prompt)
                 return
 
             history_len_before_tools = len(self.chat_history)
@@ -1226,7 +1309,9 @@ class Agent:
             # Divide by 3 (not 4): tool results are mostly code/JSON, which tokenizes
             # at roughly 3 characters per token   //4 underestimated and caused 400s.
             new_msgs = self.chat_history[history_len_before_tools:]
-            tool_result_chars = sum(len(str(msg.get("content", ""))) for msg in new_msgs)
+            tool_result_chars = sum(
+                _content_char_estimate(msg.get("content", "")) for msg in new_msgs
+            )
             estimated_total = total_tokens + tool_result_chars // 3
 
             # Check if handover is needed after tool calls, before next API call (main agent only)
@@ -1235,6 +1320,51 @@ class Agent:
                 if self._handover_failed:
                     return
                 continue
+
+    def _finish_turn(self, prompt):
+        """After the final response: track changes and report code health."""
+        BLUE = "\033[34m"
+        RESET = "\033[0m"
+        # Commit changes after agent's final response (main agent only   subagents skip this)
+        if not self.is_subagent:
+            try:
+                # Build commit message: user message + number of tool calls + agent response
+                user_message = prompt if prompt else "continuation"
+                tool_call_count = len([msg for msg in self.chat_history if msg.get("role") == "tool"])
+                commit_message = f"User: {user_message[:100]}... | Tool calls: {tool_call_count} | Agent response"
+
+                print(f"{BLUE}\ntracking changes...{RESET}")
+                self.git_manager.add_changed_files()
+                commit_id = self.git_manager.commit_if_changed(commit_message)
+                if commit_id is None:
+                    print(f"{BLUE}no changes to track{RESET}")
+                else:
+                    print(f"{BLUE}type /undo to undo the last code changes{RESET}")
+            except Exception as commit_err:
+                # Don't fail the agent if commit fails, just log it
+                self.console.print(f"[yellow]Warning: Failed to commit changes: {commit_err}[/yellow]")
+
+        # Emit code health stats after final response (main agent only)
+        if not self.is_subagent:
+            stats = self._build_health_stats()
+            if stats:
+                yield ("health_stats", stats)
+
+    def _claude_code_turn(self, prompt):
+        """Hand the turn to the Claude Code CLI (provider "claude-code")."""
+        from .claude_code import ClaudeCodeTurn
+
+        yield from ClaudeCodeTurn(self, prompt).run()
+        if not self._cancelled():
+            yield from self._finish_turn(prompt)
+
+    def _antigravity_turn(self, prompt):
+        """Hand the turn to the Antigravity CLI over ACP (provider "antigravity")."""
+        from .antigravity import AntigravityTurn
+
+        yield from AntigravityTurn(self, prompt).run()
+        if not self._cancelled():
+            yield from self._finish_turn(prompt)
 
     def _reindex_before_message(self):
         """Incrementally re-index the codebase before processing a user message.

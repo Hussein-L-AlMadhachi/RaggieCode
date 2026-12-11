@@ -41,6 +41,16 @@ Behaviors controlled per provider:
   forbidden_params:
     Parameters that must NOT be sent to this provider (e.g. Grok reasoning
     models reject presence_penalty, frequency_penalty, stop).
+
+  image_input:
+    Whether the provider accepts vision input (an image sent as a content
+    block). Providers whose API has no vision model at all (DeepSeek,
+    GPT4All) set this to False; ReadImage refuses to send images there.
+
+  image_detail:
+    Whether the provider documents the optional ``detail`` hint on the
+    ``image_url`` object. Only OpenAI and xAI accept it; the other
+    OpenAI-compatible endpoints ignore or reject unknown keys.
 """
 
 from typing import Dict, List, Any, Optional
@@ -54,6 +64,14 @@ KNOWN_PROVIDERS = [
     # Local LLM providers (OpenAI-compatible endpoints)
     "ollama", "lm-studio", "llama-cpp", "vllm",
     "text-generation-webui", "jan", "gpt4all",
+    # Runs the optional Codex SDK with the user's ChatGPT sign-in.
+    "codex",
+    # Runs the locally installed, logged-in Claude Code CLI through the
+    # Claude Agent SDK (uses the user's own Claude subscription; no API key).
+    "claude-code",
+    # Runs the locally installed, logged-in Antigravity CLI (`agy acp`) over
+    # ACP (uses the user's own Google Antigravity login; no API key).
+    "antigravity",
 ]
 
 
@@ -312,7 +330,142 @@ PROVIDER_BEHAVIORS: Dict[str, Dict[str, Any]] = {
 }
 
 
-# Default behavior for unknown / unspecified providers.
+# ----------------------------------------------------------------------
+# Vision input (image blocks) support.
+#
+# Every provider above is reached through the OpenAI-compatible chat
+# completions API, so the wire shape for an image is the same everywhere:
+# a user message whose content is
+#
+#   [{"type": "text", "text": ...},
+#    {"type": "image_url", "image_url": {"url": "data:<mime>;base64,<data>"}}]
+#
+# The two axes that actually differ are whether the endpoint can do vision
+# at all and whether it accepts the optional "detail" hint, so they are
+# applied here in one place instead of repeating them in every entry.
+# ----------------------------------------------------------------------
+
+# APIs with no vision model behind them: sending an image block is a 400.
+_NO_IMAGE_INPUT = {"deepseek", "gpt4all"}
+
+# Providers that document (and honor) image_url.detail. OpenAI wants
+# "high"/"low"/"auto"; xAI accepts the same hint for grok vision models.
+_IMAGE_DETAIL_PROVIDERS = {"openai", "grok"}
+
+for _provider, _behavior in PROVIDER_BEHAVIORS.items():
+    _behavior.setdefault("image_input", _provider not in _NO_IMAGE_INPUT)
+    _behavior.setdefault("image_detail", _provider in _IMAGE_DETAIL_PROVIDERS)
+
+
+# Default behavior for unknown / unspecified providers. An unknown
+# OpenAI-compatible endpoint most likely accepts the standard image block,
+# so image input is allowed optimistically and the detail hint is not sent.
+PROVIDER_BEHAVIORS["claude-code"] = {
+    # Not an OpenAI-compatible endpoint: the agent hands the whole turn to the
+    # Claude Code CLI (see Agent/claude_code.py), which runs its own tool loop
+    # with its built-in tools plus raggie's non-clashing tools over MCP.
+    "native_agent": "claude-code",
+    "requires_api_key": False,
+    "pass_reasoning_back": False,
+    "thinking_mode": None,
+    # Mapped onto Claude Code's --effort; "auto" leaves its default.
+    "reasoning_effort_supported": True,
+    "reasoning_effort_values": ["low", "medium", "high", "xhigh", "max"],
+    "reasoning_effort_default": None,
+    "forbidden_params": [],
+    "image_input": True,
+    "image_detail": False,
+    # Fallback for the model selectors when Claude Code can't be asked for
+    # the account's own list (Agent/claude_code.available_models). Claude
+    # Code also accepts the aliases opus / sonnet / haiku.
+    "models": [
+        {"id": "claude-opus-5-5", "label": "Opus 5.5"},
+        {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5"},
+        {"id": "claude-fable-5-2", "label": "Fable 5.2"},
+        {"id": "claude-haiku-5-5", "label": "Haiku 5.5"},
+    ],
+    # Used when a role leaves its model / subagent model blank: the main
+    # agent plans and edits on Opus, Claude Code's Task subagents run Sonnet.
+    "default_model": "claude-opus-5-5",
+    "default_subagent_model": "claude-sonnet-5-5",
+}
+
+PROVIDER_BEHAVIORS["codex"] = {
+    "native_agent": "codex",
+    "requires_api_key": False,
+    "reasoning_effort_supported": True,
+    "reasoning_effort_values": ["minimal", "low", "medium", "high", "xhigh"],
+    "image_input": False,
+    "default_model": "default",
+    "models": [{"id": "default", "label": "Codex default"}],
+}
+
+PROVIDER_BEHAVIORS["antigravity"] = {
+    # Not an OpenAI-compatible endpoint: the agent hands the whole turn to the
+    # Antigravity CLI (`agy acp`, see Agent/antigravity.py), which runs its
+    # own tool loop with its built-in tools plus raggie's tools over MCP.
+    "native_agent": "antigravity",
+    "requires_api_key": False,
+    "pass_reasoning_back": False,
+    "thinking_mode": None,
+    # Mapped onto Antigravity's effort config option; "auto" leaves its default.
+    "reasoning_effort_supported": True,
+    "reasoning_effort_values": ["low", "medium", "high", "xhigh", "max"],
+    "reasoning_effort_default": None,
+    "forbidden_params": [],
+    "image_input": True,
+    "image_detail": False,
+    # Fallback for the model selectors when `agy` can't be asked for the
+    # account's live list (Agent/antigravity.available_models).
+    "models": [
+        {"id": "gemini-4-neon", "label": "Gemini 4 Neon"},
+        {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen"},
+        {"id": "gemini-3.1-pro", "label": "Gemini 3.1 Pro"},
+        {"id": "gemini-3.1-flash", "label": "Gemini 3.1 Flash"},
+    ],
+    "default_model": "gemini-4-neon",
+    "default_subagent_model": "gemini-3.1-flash",
+}
+
+
+def provider_models(provider: str) -> List[Dict[str, str]]:
+    """Known models for a provider as ``{"id", "label"}`` dicts ([] if none)."""
+    return [dict(m) for m in get_behavior(provider).get("models", [])]
+
+
+def requires_api_key(provider: str) -> bool:
+    """False for providers that authenticate on their own (Claude Code login)."""
+    return bool(get_behavior(provider).get("requires_api_key", True))
+
+
+def native_agent(provider: str) -> str:
+    """Name of the native agent runtime a provider uses, or "" for plain APIs."""
+    return get_behavior(provider).get("native_agent", "") or ""
+
+
+def resolve_model(role_config: Dict) -> str:
+    """The role's main model, or the provider's default when it is blank."""
+    model = (role_config.get("model") or "").strip()
+    if model:
+        return model
+    provider = role_config.get("provider", "") or ""
+    return get_behavior(provider).get("default_model", "") or ""
+
+
+def resolve_subagent_model(role_config: Dict) -> str:
+    """Model for the role's subagents.
+
+    Uses the role's ``subagent_model`` when set, then the provider's default
+    (Sonnet for claude-code), then the role's own main model.
+    """
+    model = (role_config.get("subagent_model") or "").strip()
+    if model:
+        return model
+    provider = role_config.get("provider", "") or ""
+    default = get_behavior(provider).get("default_subagent_model", "") or ""
+    return default or resolve_model(role_config)
+
+
 _DEFAULT_BEHAVIOR = {
     "pass_reasoning_back": False,
     "thinking_mode": None,
@@ -320,6 +473,8 @@ _DEFAULT_BEHAVIOR = {
     "reasoning_effort_values": [],
     "reasoning_effort_default": None,
     "forbidden_params": [],
+    "image_input": True,
+    "image_detail": False,
 }
 
 
@@ -372,6 +527,11 @@ _PROVIDER_DEFAULT_URLS: Dict[str, str] = {
     "text-generation-webui": "http://localhost:5000/v1",
     "jan": "http://localhost:1337/v1",
     "gpt4all": "http://localhost:4891/v1",
+    # Placeholder URLs for providers that run a local agent.
+    "codex": "codex://local",
+    "claude-code": "claude-code://local",
+    # Placeholder: Antigravity talks to Google itself via `agy acp`.
+    "antigravity": "antigravity://local",
 }
 
 
@@ -464,6 +624,43 @@ def resolve_user_agent(role_config: Dict) -> str:
 def get_behavior(provider: str) -> Dict[str, Any]:
     """Return the behavior flags for a provider, falling back to defaults."""
     return PROVIDER_BEHAVIORS.get(provider, _DEFAULT_BEHAVIOR)
+
+
+def supports_image_input(provider: str) -> bool:
+    """True when the provider accepts an image as a content block."""
+    return bool(get_behavior(provider).get("image_input", True))
+
+
+def build_image_content(
+    provider: str, mime_type: str, base64_data: str, text: str
+) -> Optional[List[Dict[str, Any]]]:
+    """Build the content blocks that carry one inline image.
+
+    The image is always sent inline as a ``data:`` URL: every provider here
+    accepts that form, while remote-URL fetching is optional (and disabled on
+    Ollama) or restricted (vLLM's --allowed-local-media-path).
+
+    ``detail`` is only added for providers that document it, because it is
+    not part of the OpenAI-compatible contract other endpoints implement and
+    strict upstreams (e.g. Anthropic through OpenCode Zen) reject it.
+
+    Returns None when the provider cannot take image input at all, so the
+    caller can tell the model the image was not delivered instead of
+    pretending it was.
+    """
+    if not supports_image_input(provider):
+        return None
+
+    image_url: Dict[str, Any] = {"url": f"data:{mime_type};base64,{base64_data}"}
+    if get_behavior(provider).get("image_detail"):
+        # "high" keeps small screenshot text legible; the API downscales to
+        # its tile budget anyway, so this is the safe choice for code agents.
+        image_url["detail"] = "high"
+
+    return [
+        {"type": "text", "text": text},
+        {"type": "image_url", "image_url": image_url},
+    ]
 
 
 def filter_messages_for_provider(
